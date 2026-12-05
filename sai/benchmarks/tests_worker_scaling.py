@@ -4,8 +4,11 @@ import tempfile
 import time
 import unittest
 from datetime import timedelta
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
+from django.core.management import call_command
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
@@ -14,9 +17,11 @@ from .worker_scaling.fake_pipeline import (
     COLLECT_STAGE,
     DEFAULT_STAGE_SECONDS,
     INJECTED_ERROR,
+    SCHEDULER,
     STAGES,
     FakePipeline,
     MemoryLog,
+    patched_scheduler,
     patched_worker,
     stage_delay,
     stage_fails,
@@ -47,6 +52,7 @@ from .worker_scaling.seed import (
     seed,
     seed_two_sources,
 )
+from .worker_scaling.worker_proc import worker_command
 
 
 def job(company, started, completed, status='SUCCEEDED', created=0.0, job_id=None):
@@ -581,13 +587,30 @@ class HarnessWiringTests(TestCase):
         codes = {error['code'] for job in jobs for error in job.errors}
         self.assertEqual(codes, {INJECTED_ERROR})
 
-    def test_scheduler_is_disabled(self):
-        from sources import worker
+    # Worker 프로세스는 배포의 다중 Worker 구성과 같은 run_jobs --no-schedule 을 돈다. 주기 작업은 돌지 않는다.
+    def test_worker_runs_jobs_without_the_schedule(self):
+        from sources.models import IngestionJob
 
+        companies = seed(company_weights('W1', 2), documents_per_company=1)
         log = MemoryLog()
-        pipeline = FakePipeline(self.config({}), 0, log)
-        with patched_worker(pipeline, log, 0):
-            self.assertEqual(worker._run_schedule(None), [])
+        pipeline = FakePipeline(self.config(companies), 0, log)
+        command = worker_command({'idle_seconds': 0, 'stop_after_idle': 1}, 0)
+
+        with (
+            patched_worker(pipeline, log, 0),
+            patch('sources.worker._run_schedule') as schedule,
+        ):
+            call_command(*command, stdout=StringIO())
+
+        schedule.assert_not_called()
+        self.assertEqual(command[:2], ['run_jobs', '--no-schedule'])
+        self.assertEqual(
+            set(IngestionJob.objects.values_list('status', flat=True)),
+            {IngestionJob.Status.SUCCEEDED},
+        )
+        self.assertEqual(
+            [event['worker'] for event in log.events if event['type'] == 'job'], [0, 0]
+        )
 
     # W2 요청은 실제 수집 API 뷰와 GitHub 웹훅 처리 함수를 탄다. 만들어진 COLLECT Job 은 Slack·GitHub 를
     # 부르지 않고 가짜 수집 단계를 거쳐 실제 처리 경로로 이어져야 한다.
@@ -623,7 +646,8 @@ class HarnessWiringTests(TestCase):
         ]
         self.assertEqual(sorted(classified), sorted(RawDocument.objects.values_list('id', flat=True)))
 
-    # W3 는 reaper 만 켠다. reaper 가 정리한 Job 은 나중에 상태가 덮어써져도 기록으로 남아야 한다.
+    # W3 는 별도 스케줄러 프로세스에서 reaper 만 켠다. reaper 가 정리한 Job 은 나중에 상태가 덮어써져도
+    # 기록으로 남아야 한다.
     def test_reaper_only_schedule_records_reaped_jobs(self):
         from sources import worker
         from sources.models import IngestionJob
@@ -635,10 +659,13 @@ class HarnessWiringTests(TestCase):
         job.save(update_fields=['status', 'started_at'])
 
         log = MemoryLog()
-        pipeline = FakePipeline(self.config({}), 0, log)
-        with patched_worker(pipeline, log, 0, reaper=(10.0, 1.0)):
-            self.assertEqual(worker._run_schedule(timezone.now()), [])
+        with patched_scheduler(log, (10.0, 1.0)):
+            self.assertEqual(worker.SCHEDULE_EVERY, timedelta(seconds=1))
+            self.assertEqual(worker.run_schedule(timezone.now()), [])
 
         job.refresh_from_db()
         self.assertEqual(job.status, IngestionJob.Status.FAILED)
-        self.assertEqual([(event['type'], event['job']) for event in log.events], [('reap', job.id)])
+        self.assertEqual(
+            [(event['type'], event['job'], event['worker']) for event in log.events],
+            [('reap', job.id, SCHEDULER)],
+        )

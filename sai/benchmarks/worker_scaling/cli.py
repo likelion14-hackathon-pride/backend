@@ -54,7 +54,8 @@ def build_parser():
             'W1: 회사마다 PROCESS Job 1개 (확장성). W1-skew: 첫 Job 만 8배 길게 (공정성). '
             'W2: 회사마다 수집 API·GitHub 웹훅 요청을 동시에 보낸 뒤 주기적으로 더 보낸다 (생성·실행 정합성). '
             'W3-long: STALE 의 약 3배 걸리는 Job. W3-kill: 실행 중 Worker 강제 종료. '
-            'W3-pause: 실행 중 Worker 일시 정지 (장애). W3 는 reaper 를 켜고 STALE·스케줄 주기를 줄인다.'
+            'W3-pause: 실행 중 Worker 일시 정지 (장애). W3 는 별도 스케줄러 프로세스에서 reaper 를 켜고 '
+            'STALE·스케줄 주기를 줄인다. Worker 는 run_jobs --no-schedule 을 돈다.'
         ),
     )
     run.add_argument('--scenario', choices=SCENARIOS, default='W1')
@@ -97,7 +98,7 @@ def build_parser():
     )
     w3.add_argument(
         '--schedule-seconds', type=_positive, default=2.0,
-        help='큐가 비었을 때 스케줄러(reaper)를 도는 주기. 실제 기본값은 60초',
+        help='별도 스케줄러 프로세스가 reaper 를 도는 주기. 실제 기본값은 60초',
     )
     w3.add_argument('--fault-after', type=_non_negative, default=1.0, help='대상 Job 시작 후 장애까지(초)')
     w3.add_argument('--pause-seconds', type=_positive, help='W3-pause 정지 시간. 기본값: STALE 의 2배')
@@ -111,6 +112,8 @@ def build_parser():
     worker = subparsers.add_parser('worker', help=argparse.SUPPRESS)
     worker.add_argument('--run-dir', required=True)
     worker.add_argument('--worker-id', type=int, required=True)
+    scheduler = subparsers.add_parser('scheduler', help=argparse.SUPPRESS)
+    scheduler.add_argument('--run-dir', required=True)
 
     return parser
 
@@ -122,6 +125,12 @@ def main(argv=None):
         from .worker_proc import run_worker
 
         run_worker(options.run_dir, options.worker_id)
+        return 0
+
+    if options.command == 'scheduler':
+        from .worker_proc import run_scheduler
+
+        run_scheduler(options.run_dir)
         return 0
 
     if options.command == 'report':
