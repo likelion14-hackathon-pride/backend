@@ -2,6 +2,7 @@ import hashlib
 import hmac
 
 from .models import Connection, IngestionJob, Item
+from .queue import enqueue_job
 
 
 SUPPORTED_ACTIONS = {
@@ -69,19 +70,6 @@ def handle_github_event(event_name, data):
     if item is None:
         return None
 
-    # 같은 레포의 이벤트가 짧은 시간에 여러 개 오면 대기 중인 작업 하나로 합친다.
-    queued = IngestionJob.objects.filter(
-        company=item.company,
-        kind=IngestionJob.Kind.COLLECT,
-        status=IngestionJob.Status.QUEUED,
-        item_ids=[item.id],
-    ).first()
-    if queued:
-        return queued
-
-    return IngestionJob.objects.create(
-        company=item.company,
-        connection=item.connection,
-        kind=IngestionJob.Kind.COLLECT,
-        item_ids=[item.id],
-    )
+    # 같은 연결의 이벤트가 짧은 시간에 여러 개 오면 대기 중인 수집 작업 하나로 합친다.
+    # 실행 중인 작업이 있으면 새 대기 작업이 생기고, 앞 작업이 끝난 뒤 실행된다.
+    return enqueue_job(item.company, item.connection, IngestionJob.Kind.COLLECT, [item.id])

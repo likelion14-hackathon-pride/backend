@@ -7,6 +7,7 @@ from companies.models import Company
 from .ingestion import has_pending_work
 from .local_files import LocalFileStorageError, object_exists
 from .models import Connection, IngestionJob, Item
+from .queue import enqueue_job
 
 # 아침에 받은 지시가 점심때 카드로 뜨면 늦다. 처리할 것이 있을 때만 돈다.
 PROCESS_EVERY = timedelta(minutes=10)
@@ -37,12 +38,6 @@ def _is_due(last, every, now):
     wait = RETRY_AFTER if last.status in FAILED_STATUSES else every
 
     return last.created_at + wait <= now
-
-
-def _enqueue(company, connection, kind, item_ids):
-    return IngestionJob.objects.create(
-        company=company, connection=connection, kind=kind, item_ids=item_ids
-    )
 
 
 def _active_connection(company, kind):
@@ -108,9 +103,9 @@ def _local_due_job(company, now):
         if not has_pending_work(company):
             return None
 
-        return _enqueue(company, connection, IngestionJob.Kind.PROCESS, live_item_ids)
+        return enqueue_job(company, connection, IngestionJob.Kind.PROCESS, live_item_ids)
 
-    return _enqueue(company, connection, IngestionJob.Kind.COLLECT, item_ids)
+    return enqueue_job(company, connection, IngestionJob.Kind.COLLECT, item_ids)
 
 
 def _github_due_job(company, now):
@@ -129,11 +124,11 @@ def _github_due_job(company, now):
         if not _attempted_recently(company, item_id, now)
     ]
     if fresh_ids:
-        return _enqueue(company, connection, IngestionJob.Kind.COLLECT, fresh_ids)
+        return enqueue_job(company, connection, IngestionJob.Kind.COLLECT, fresh_ids)
 
     # 웹훅 설정을 건너뛴 회사에는 이 주기가 유일한 갱신 경로다.
     if _is_due(_last_job(company, IngestionJob.Kind.COLLECT, connection), COLLECT_EVERY, now):
-        return _enqueue(company, connection, IngestionJob.Kind.COLLECT, item_ids)
+        return enqueue_job(company, connection, IngestionJob.Kind.COLLECT, item_ids)
 
     if not _is_due(_last_job(company, IngestionJob.Kind.PROCESS, connection), PROCESS_EVERY, now):
         return None
@@ -141,7 +136,7 @@ def _github_due_job(company, now):
     if not has_pending_work(company):
         return None
 
-    return _enqueue(company, connection, IngestionJob.Kind.PROCESS, item_ids)
+    return enqueue_job(company, connection, IngestionJob.Kind.PROCESS, item_ids)
 
 
 def _slack_due_job(company, now):
@@ -159,11 +154,11 @@ def _slack_due_job(company, now):
         if not _attempted_recently(company, item_id, now)
     ]
     if fresh_ids:
-        return _enqueue(company, connection, IngestionJob.Kind.COLLECT, fresh_ids)
+        return enqueue_job(company, connection, IngestionJob.Kind.COLLECT, fresh_ids)
 
     # 수집이 먼저다. 새 원문을 가져오면 어차피 뒤이어 처리까지 한다.
     if _is_due(_last_job(company, IngestionJob.Kind.COLLECT, connection), COLLECT_EVERY, now):
-        return _enqueue(company, connection, IngestionJob.Kind.COLLECT, item_ids)
+        return enqueue_job(company, connection, IngestionJob.Kind.COLLECT, item_ids)
 
     if not _is_due(_last_job(company, IngestionJob.Kind.PROCESS, connection), PROCESS_EVERY, now):
         return None
@@ -172,7 +167,7 @@ def _slack_due_job(company, now):
     if not has_pending_work(company):
         return None
 
-    return _enqueue(company, connection, IngestionJob.Kind.PROCESS, item_ids)
+    return enqueue_job(company, connection, IngestionJob.Kind.PROCESS, item_ids)
 
 
 def _due_job(company, now):
