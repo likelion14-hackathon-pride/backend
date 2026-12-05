@@ -212,3 +212,20 @@ class IngestionJob(models.Model):
 
     class Meta:
         db_table = 'sources_ingestionjob'
+        constraints = [
+            # 처리 단계는 회사 전체 원문을 대상으로 한다. 같은 회사 Job 두 개가 함께 돌면 같은 원문을
+            # 두 번 분류하고, 같은 지시에 카드가 두 장 생긴다. 한 회사의 Job 은 하나씩만 실행한다.
+            models.UniqueConstraint(
+                fields=['company'],
+                condition=models.Q(status='RUNNING'),
+                name='uniq_running_job_per_company',
+            ),
+            # 같은 연결·종류의 대기 Job 은 하나로 합친다(queue.enqueue_job). 실행 중에 들어온 요청은
+            # 이 대기 Job 에 쌓였다가 앞 Job 이 끝난 뒤 한 번에 처리된다.
+            # COLLECT 와 PROCESS 는 하는 일이 달라서(슬랙을 다시 읽는지) 따로 하나씩 둔다.
+            models.UniqueConstraint(
+                fields=['company', 'connection', 'kind'],
+                condition=models.Q(status='QUEUED'),
+                name='uniq_queued_job_per_connection_kind',
+            ),
+        ]
