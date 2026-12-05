@@ -17,8 +17,19 @@ SUMMARY_PATHS = (
     'jobs.failure_rate',
     'jobs.partial_rate',
     'jobs.unfinished',
+    'jobs.total',
     'jobs.same_company_overlap.pairs',
     'jobs.same_company_overlap.seconds',
+    'jobs.queued_duplicates.max_queued',
+    'jobs.queued_duplicates.keys_with_extra',
+    'processing.duplicate_documents',
+    'processing.extra_processings',
+    'requests.total',
+    'faults.reaped',
+    'faults.finished_after_reap',
+    'faults.overwritten',
+    'faults.stuck_seconds',
+    'faults.reap_delay_seconds',
     'database.lock_wait.max',
     'database.lock_wait.samples_with_wait',
     'database.rollbacks',
@@ -86,8 +97,39 @@ def company_overlap(jobs):
     return {'pairs': pairs, 'seconds': seconds, 'companies': len(companies)}
 
 
+# 같은 (회사, 연결, 종류)에 QUEUED 로 동시에 존재한 Job 수의 최댓값. 1을 넘으면 중복 생성이다.
+# QUEUED 구간은 [created, started) 이고, 시작하지 못한 Job 은 측정이 끝날 때까지 QUEUED 로 본다.
+def queued_duplicates(jobs):
+    spans = defaultdict(list)
+    for job in jobs:
+        end = job['started'] if job['started'] is not None else job['completed']
+        key = (job['company'], job.get('connection'), job.get('kind'))
+        spans[key].append((job['created'], math.inf if end is None else end))
+
+    max_queued = 0
+    keys_with_extra = 0
+    for intervals in spans.values():
+        # 같은 시각이면 끝(-1)을 시작(+1)보다 먼저 센다. 맞닿은 구간은 겹침이 아니다.
+        points = sorted(
+            [(start, 1) for start, _ in intervals] + [(end, -1) for _, end in intervals]
+        )
+        current = peak = 0
+        for _, delta in points:
+            current += delta
+            peak = max(peak, current)
+        max_queued = max(max_queued, peak)
+        keys_with_extra += peak > 1
+
+    return {
+        'keys': len(spans),
+        'jobs_per_key_max': max((len(intervals) for intervals in spans.values()), default=0),
+        'max_queued': max_queued,
+        'keys_with_extra': keys_with_extra,
+    }
+
+
 # jobs 는 DB Job 행을 기준 시각(측정 시작)부터의 초로 바꾼 dict 목록이다.
-# 키: id, company, status, created, started, completed (값이 없으면 None)
+# 키: id, company, connection, kind, status, created, started, completed (값이 없으면 None)
 def job_metrics(jobs):
     total = len(jobs)
     finished = [
@@ -115,6 +157,78 @@ def job_metrics(jobs):
         'wait': describe(waits),
         'run': describe(runs),
         'same_company_overlap': company_overlap(jobs),
+        'queued_duplicates': queued_duplicates(jobs),
+    }
+
+
+# 같은 원문을 분류 단계에서 두 번 이상 처리한 횟수. 순서대로 실행되면 뒤 Job 은 이미 분류된 원문을 읽지 않으므로
+# 중복은 같은 회사 Job 이 겹쳐 돌 때만 생긴다. 분류는 원문마다 LLM 을 부르는 단계라 중복이 곧 비용이다.
+def duplicate_processing(events):
+    counts = Counter()
+    for event in events:
+        if event.get('type') == 'stage' and event.get('stage') == 'classify' and not event.get('failed'):
+            counts.update(event.get('documents') or [])
+
+    repeated = [count for count in counts.values() if count > 1]
+
+    return {
+        'documents': len(counts),
+        'duplicate_documents': len(repeated),
+        'extra_processings': sum(count - 1 for count in repeated),
+    }
+
+
+# W2 부하 생성기가 남긴 요청 기록. path 는 요청 경로(api_slack, api_github, webhook_github)다.
+def request_summary(records):
+    return {
+        'total': len(records),
+        'by_path': dict(sorted(Counter(record['path'] for record in records).items())),
+        'errors': sum(1 for record in records if record.get('error')),
+        'distinct_jobs': len({record['job'] for record in records if record.get('job') is not None}),
+    }
+
+
+# W3: reaper 가 정리한 Job 과 그 뒤에 일어난 일. events 는 Worker 기록(job_start, job, reap),
+# fault 는 runner 가 넣은 장애 기록이다. 시각은 모두 측정 시작부터의 초다.
+def fault_metrics(jobs, events, fault, stale_seconds):
+    jobs_by_id = {job['id']: job for job in jobs}
+    finished = {event['job']: event for event in events if event.get('type') == 'job'}
+
+    details = []
+    for reap in sorted(
+        (event for event in events if event.get('type') == 'reap'), key=lambda event: event['time']
+    ):
+        job = jobs_by_id.get(reap['job']) or {}
+        run_end = finished.get(reap['job'])
+        started = job.get('started')
+        details.append({
+            'job': reap['job'],
+            'reaped_at': reap['time'],
+            # STALE 를 넘긴 뒤 reaper 가 실제로 돌기까지 더 걸린 시간. 큐가 비어야 스케줄러가 돈다.
+            'reap_delay_seconds': None if started is None else reap['time'] - (started + stale_seconds),
+            # 정리된 뒤에 원래 Worker 가 run_job 을 끝냈다. 죽은 것이 아니라 살아 있거나 멈춰 있었다.
+            'finished_after_reap': run_end is not None and run_end['end'] > reap['time'],
+            'final_status': job.get('status'),
+        })
+
+    stuck = None
+    if fault and fault.get('kind') == 'kill':
+        target = next((item for item in details if item['job'] == fault['job']), None)
+        if target is not None:
+            stuck = target['reaped_at'] - fault['at']
+
+    delays = [item['reap_delay_seconds'] for item in details if item['reap_delay_seconds'] is not None]
+
+    return {
+        'fault': fault,
+        'reaped': len(details),
+        'finished_after_reap': sum(1 for item in details if item['finished_after_reap']),
+        # reaper 가 FAILED 로 정리했는데 최종 상태가 FAILED 가 아니면 원래 Worker 가 덮어쓴 것이다.
+        'overwritten': sum(1 for item in details if item['final_status'] != 'FAILED'),
+        # 죽은 Worker 의 Job 이 RUNNING 으로 남아 있던 시간 (W3-kill)
+        'stuck_seconds': stuck,
+        'reap_delay_seconds': max(delays) if delays else None,
+        'details': details,
     }
 
 

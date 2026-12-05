@@ -1,8 +1,8 @@
 import argparse
 
 from .database import DEFAULT_DATABASE
-from .fake_pipeline import DEFAULT_STAGE_SECONDS
-from .seed import SCENARIOS
+from .fake_pipeline import DEFAULT_COLLECT_SECONDS, DEFAULT_STAGE_SECONDS
+from .seed import DEFAULT_COMPANIES, SCENARIOS
 
 
 def _positive_int(value):
@@ -17,6 +17,14 @@ def _non_negative(value):
     number = float(value)
     if number < 0:
         raise argparse.ArgumentTypeError('0 이상이어야 합니다')
+
+    return number
+
+
+def _positive(value):
+    number = float(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError('0보다 커야 합니다')
 
     return number
 
@@ -40,16 +48,34 @@ def build_parser():
     )
     subparsers = parser.add_subparsers(dest='command', required=True)
 
-    run = subparsers.add_parser('run', help='시나리오를 Worker N개로 반복 측정')
+    run = subparsers.add_parser(
+        'run', help='시나리오를 Worker N개로 반복 측정',
+        description=(
+            'W1: 회사마다 PROCESS Job 1개 (확장성). W1-skew: 첫 Job 만 8배 길게 (공정성). '
+            'W2: 회사마다 수집 API·GitHub 웹훅 요청을 동시에 보낸 뒤 주기적으로 더 보낸다 (생성·실행 정합성). '
+            'W3-long: STALE 의 약 3배 걸리는 Job. W3-kill: 실행 중 Worker 강제 종료. '
+            'W3-pause: 실행 중 Worker 일시 정지 (장애). W3 는 reaper 를 켜고 STALE·스케줄 주기를 줄인다.'
+        ),
+    )
     run.add_argument('--scenario', choices=SCENARIOS, default='W1')
     run.add_argument('--workers', type=_positive_int, default=1)
     run.add_argument('--repeat', type=_positive_int, default=3)
-    run.add_argument('--companies', type=_positive_int, default=64)
-    run.add_argument('--documents', type=_positive_int, default=3, help='회사별 미분류 원문 수')
+    run.add_argument(
+        '--companies', type=_positive_int,
+        help='기본값: ' + ', '.join(f'{name}={count}' for name, count in DEFAULT_COMPANIES.items()),
+    )
+    run.add_argument(
+        '--documents', type=_positive_int, default=3,
+        help='회사별 미분류 원문 수 (W2 는 채널·레포마다)',
+    )
     run.add_argument(
         '--stage-scale', type=_non_negative, default=1.0,
         help='단계 기준 지연 배수. 기본 지연: '
         + ', '.join(f'{stage}={seconds}s' for stage, seconds in DEFAULT_STAGE_SECONDS.items()),
+    )
+    run.add_argument(
+        '--collect-seconds', type=_non_negative, default=DEFAULT_COLLECT_SECONDS,
+        help='COLLECT Job 의 수집 단계 기준 지연 (W2)',
     )
     run.add_argument('--jitter', type=_rate, default=0.2, help='단계 지연 ± 비율')
     run.add_argument('--error-rate', type=_rate, default=0.0, help='단계별 주입 오류 확률')
@@ -57,6 +83,24 @@ def build_parser():
     run.add_argument('--idle-seconds', type=_non_negative, default=0.2)
     run.add_argument('--stop-after-idle', type=_positive_int, default=5)
     run.add_argument('--timeout', type=float, default=1800, help='측정 1회 제한 시간(초)')
+
+    w2 = run.add_argument_group('W2 요청 부하')
+    w2.add_argument('--burst', type=_positive_int, default=100, help='측정 시작 때 회사마다 보내는 요청 수')
+    w2.add_argument('--clients', type=_positive_int, default=16, help='동시에 요청을 보내는 스레드 수')
+    w2.add_argument('--interval', type=_positive, default=3.0, help='주기 요청 간격(초)')
+    w2.add_argument('--rounds', type=int, default=5, help='주기 요청 횟수')
+
+    w3 = run.add_argument_group('W3 장애')
+    w3.add_argument(
+        '--stale-seconds', type=_positive, default=10.0,
+        help='reaper 가 RUNNING Job 을 죽은 것으로 보는 시간. 실제 기본값은 30분',
+    )
+    w3.add_argument(
+        '--schedule-seconds', type=_positive, default=2.0,
+        help='큐가 비었을 때 스케줄러(reaper)를 도는 주기. 실제 기본값은 60초',
+    )
+    w3.add_argument('--fault-after', type=_non_negative, default=1.0, help='대상 Job 시작 후 장애까지(초)')
+    w3.add_argument('--pause-seconds', type=_positive, help='W3-pause 정지 시간. 기본값: STALE 의 2배')
     run.add_argument('--database', default=DEFAULT_DATABASE)
     run.add_argument('--output-dir', help='기본값: benchmarks/results/worker_scaling')
 

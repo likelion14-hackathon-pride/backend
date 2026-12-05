@@ -2,6 +2,7 @@ import json
 import random
 import time
 from contextlib import ExitStack
+from datetime import timedelta
 from unittest.mock import patch
 
 
@@ -19,6 +20,11 @@ DEFAULT_STAGE_SECONDS = {
 }
 STAGES = tuple(DEFAULT_STAGE_SECONDS)
 INJECTED_ERROR = 'bench_injected_error'
+
+# COLLECT Job 의 수집 단계(Slack 채널·GitHub 레포 다시 읽기) 기준 지연(초). W2 에서만 쓰인다.
+# 다시 읽어도 새 원문은 만들지 않는다. 같은 채널을 또 읽으면 실제로도 바뀐 것이 없다.
+DEFAULT_COLLECT_SECONDS = 0.3
+COLLECT_STAGE = 'collect'
 
 
 # 지연과 오류는 (seed, 회사, 단계)로만 정한다. 어느 Worker 가 집든, Worker 를 몇 개 띄우든 같은 작업량이 된다.
@@ -41,7 +47,7 @@ class EventLog:
     def __init__(self, path):
         self._file = open(path, 'a', encoding='utf-8')
 
-    # Worker 가 강제 종료돼도 그때까지의 기록은 남도록 매번 flush 한다. 이벤트는 Job 당 6줄뿐이다.
+    # Worker 가 강제 종료돼도 그때까지의 기록은 남도록 매번 flush 한다. 이벤트는 Job 당 열 줄 남짓이다.
     def write(self, event):
         self._file.write(json.dumps(event, ensure_ascii=False) + '\n')
         self._file.flush()
@@ -58,11 +64,20 @@ class MemoryLog:
         self.events.append(event)
 
 
-# sources.ingestion 이 import 해 둔 AI 단계 5개만 바꾼다. 반환 형태는 실제 함수와 같고,
-# 오류는 실제 단계처럼 errors 목록으로 돌려줘 Job 이 PARTIAL 이 되게 한다.
+class _FakeSlackClient:
+    def __init__(self, token):
+        self.token = token
+
+    def auth_test(self):
+        return {'url': 'https://bench.slack.com/'}
+
+
+# sources.ingestion 이 import 해 둔 AI 단계 5개와 Slack·GitHub 수집 함수만 바꾼다. 반환 형태는 실제 함수와
+# 같고, 오류는 실제 단계처럼 errors 목록으로 돌려줘 Job 이 PARTIAL 이 되게 한다.
 class FakePipeline:
     def __init__(self, config, worker_id, log):
         self.stage_seconds = config['stage_seconds']
+        self.collect_seconds = config.get('collect_seconds', DEFAULT_COLLECT_SECONDS)
         self.jitter = config['jitter']
         self.error_rate = config['error_rate']
         self.seed = config['seed']
@@ -71,21 +86,19 @@ class FakePipeline:
         self.log = log
         self.job = None
 
-    def _stage(self, stage):
+    def _stage(self, stage, documents=None):
         job = self.job
         company = self.companies.get(
             str(job.company_id), {'key': str(job.company_id), 'weight': 1.0}
         )
-        delay = stage_delay(
-            self.seed, company['key'], stage, self.stage_seconds[stage],
-            company['weight'], self.jitter,
-        )
+        base = self.collect_seconds if stage == COLLECT_STAGE else self.stage_seconds[stage]
+        delay = stage_delay(self.seed, company['key'], stage, base, company['weight'], self.jitter)
         failed = stage_fails(self.seed, company['key'], stage, self.error_rate)
 
         start = time.time()
         time.sleep(delay)
         end = time.time()
-        self.log.write({
+        event = {
             'type': 'stage',
             'worker': self.worker_id,
             'job': job.id,
@@ -94,7 +107,10 @@ class FakePipeline:
             'start': start,
             'end': end,
             'failed': failed,
-        })
+        }
+        if documents is not None:
+            event['documents'] = documents
+        self.log.write(event)
 
         return [{'scope': stage, 'code': INJECTED_ERROR}] if failed else []
 
@@ -102,15 +118,26 @@ class FakePipeline:
         from sources.classifier import CLASSIFIER_VERSION
         from sources.models import RawDocument
 
-        errors = self._stage('classify')
-        if not errors:
-            # 실제 분류처럼 처리한 원문에 버전을 남긴다. 같은 회사 Job 이 뒤에 다시 오면
-            # has_pending_work 가 할 일이 없다고 보고 AI 단계를 건너뛰는 실제 동작이 그대로 나온다.
-            RawDocument.objects.filter(company_id=company_id).exclude(
-                classifier_version=CLASSIFIER_VERSION
-            ).update(classifier_version=CLASSIFIER_VERSION)
+        # 실제 분류처럼 시작할 때 미분류 원문을 읽어 오고, 끝나면 그 원문에 버전을 남긴다.
+        # 같은 회사 Job 이 뒤에 다시 오면 has_pending_work 가 할 일이 없다고 보고 AI 단계를 건너뛴다.
+        # 같은 회사 Job 두 개가 겹쳐 돌면 둘 다 같은 원문을 읽는다. 기록한 id 로 중복 처리를 센다.
+        pending = list(
+            RawDocument.objects.filter(company_id=company_id)
+            .exclude(classifier_version=CLASSIFIER_VERSION)
+            .order_by('id')
+            .values_list('id', flat=True)
+        )
+        errors = self._stage('classify', documents=pending)
+        if not errors and pending:
+            RawDocument.objects.filter(id__in=pending).update(classifier_version=CLASSIFIER_VERSION)
 
         return [], errors
+
+    def ingest_channel(self, item, identity_map, workspace_url, client):
+        self._stage(COLLECT_STAGE)
+
+    def ingest_repository(self, item, client):
+        self._stage(COLLECT_STAGE)
 
     def sync_chunks(self, company):
         return [], self._stage('chunks')
@@ -122,7 +149,26 @@ class FakePipeline:
         return [], self._stage('draft')
 
     def generate_cards(self, company, documents=None):
-        return [], self._stage('cards')
+        from cards.generation import GENERATOR_VERSION
+        from sources.models import RawDocument
+
+        # 실제 카드 단계는 지시가 아니라고 판정한 원문에 판정 버전을 남긴다. 남기지 않으면 has_pending_work 가
+        # 계속 참이라서, 같은 회사의 뒤 Job 이 할 일이 없어도 AI 단계를 모두 다시 돈다.
+        pending = list(
+            RawDocument.objects.filter(
+                company=company,
+                sync_state__in=[RawDocument.SyncState.CURRENT, RawDocument.SyncState.CHANGED],
+                instruction_cards__isnull=True,
+            )
+            .exclude(classified_as=RawDocument.ClassifiedAs.INSTRUCTION)
+            .exclude(card_version=GENERATOR_VERSION)
+            .values_list('id', flat=True)
+        )
+        errors = self._stage('cards')
+        if not errors and pending:
+            RawDocument.objects.filter(id__in=pending).update(card_version=GENERATOR_VERSION)
+
+        return [], errors
 
     def patches(self):
         return [
@@ -131,16 +177,29 @@ class FakePipeline:
             patch('sources.ingestion.finalize_entries', self.finalize_entries),
             patch('sources.ingestion.draft_entries', self.draft_entries),
             patch('sources.ingestion.generate_cards', self.generate_cards),
+            patch('sources.ingestion.SlackClient', _FakeSlackClient),
+            patch('sources.ingestion.build_identity_map', lambda connection: {}),
+            patch('sources.ingestion.ingest_channel', self.ingest_channel),
+            patch('sources.github_ingestion.github_client', lambda connection: None),
+            patch('sources.github_ingestion.ingest_repository', self.ingest_repository),
         ]
 
 
 # run_job 을 감싸 Job 단위 시작·종료와 처리한 Worker 를 남긴다. 지금 Job 행에는 어느 Worker 가
 # 집었는지 남지 않으므로 Worker 별 처리 수는 이 기록으로 센다.
+# 시작 기록은 W3 가 장애를 넣을 Worker 를 찾는 데 쓴다.
 def recording_run_job(original, pipeline, log, worker_id):
     def run_job(job):
         pipeline.job = job
         result = None
         start = time.time()
+        log.write({
+            'type': 'job_start',
+            'worker': worker_id,
+            'job': job.id,
+            'company': job.company_id,
+            'start': start,
+        })
         try:
             result = original(job)
             return result
@@ -160,9 +219,39 @@ def recording_run_job(original, pipeline, log, worker_id):
     return run_job
 
 
-# Worker 루프는 실제 코드 그대로 두고 AI 단계, run_job 기록, 스케줄러만 바꾼다.
+# reaper 가 Job 을 실패로 정리한 시각을 남긴다. 원래 Worker 가 나중에 상태를 덮어쓰면 Job 행에는 흔적이 남지 않는다.
+def recording_fail(original, log, worker_id):
+    def fail(job, code):
+        result = original(job, code)
+        if code == 'worker_died':
+            log.write({
+                'type': 'reap',
+                'worker': worker_id,
+                'job': job.id,
+                'company': job.company_id,
+                'time': time.time(),
+            })
+
+        return result
+
+    return fail
+
+
+# 스케줄러 중 reaper 만 남긴다. 나머지(완료 Task 삭제, Slack 답장 회수, 주기 작업 생성)는 외부 API 를 부르거나
+# 측정과 무관한 Job 을 만든다.
+def reaper_only_schedule(now):
+    from sources import worker
+
+    worker.reap_stale_jobs(now)
+
+    return []
+
+
+# Worker 루프는 실제 코드 그대로 두고 AI 단계, 수집, run_job 기록, 스케줄러만 바꾼다.
 # 스케줄러는 Slack 답장 회수와 주기 작업 생성을 부르는데, 측정 대상이 아니고 외부 API 를 부르므로 끈다.
-def patched_worker(pipeline, log, worker_id):
+# reaper 가 (STALE 초, 스케줄 주기 초)로 주어지면 W3 처럼 reaper 만 켜고 두 시간을 줄인다.
+# 실제 기본값은 STALE_AFTER 30분, SCHEDULE_EVERY 60초다.
+def patched_worker(pipeline, log, worker_id, reaper=None):
     from sources import worker
 
     stack = ExitStack()
@@ -171,6 +260,14 @@ def patched_worker(pipeline, log, worker_id):
     stack.enter_context(patch.object(
         worker, 'run_job', recording_run_job(worker.run_job, pipeline, log, worker_id)
     ))
-    stack.enter_context(patch.object(worker, '_run_schedule', lambda now: []))
+    if reaper is None:
+        stack.enter_context(patch.object(worker, '_run_schedule', lambda now: []))
+        return stack
+
+    stale_seconds, schedule_seconds = reaper
+    stack.enter_context(patch.object(worker, 'STALE_AFTER', timedelta(seconds=stale_seconds)))
+    stack.enter_context(patch.object(worker, 'SCHEDULE_EVERY', timedelta(seconds=schedule_seconds)))
+    stack.enter_context(patch.object(worker, '_fail', recording_fail(worker._fail, log, worker_id)))
+    stack.enter_context(patch.object(worker, '_run_schedule', reaper_only_schedule))
 
     return stack

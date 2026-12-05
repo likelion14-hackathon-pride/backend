@@ -82,8 +82,9 @@ def run_worker(run_dir, worker_id):
 
     log = EventLog(run_dir / f'events-w{worker_id}.jsonl')
     pipeline = FakePipeline(config, worker_id, log)
+    reaper = config.get('reaper')
     try:
-        with patched_worker(pipeline, log, worker_id):
+        with patched_worker(pipeline, log, worker_id, tuple(reaper) if reaper else None):
             (run_dir / f'ready-w{worker_id}').write_text(str(os.getpid()), encoding='utf-8')
             _wait_for(run_dir / 'gate', config['gate_timeout_seconds'])
 
