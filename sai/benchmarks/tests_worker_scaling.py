@@ -1,9 +1,12 @@
 import unittest
+from datetime import timedelta
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
+from django.utils import timezone
 
 from .worker_scaling.database import BenchDatabaseError, check_bench_name
 from .worker_scaling.fake_pipeline import (
+    COLLECT_STAGE,
     DEFAULT_STAGE_SECONDS,
     INJECTED_ERROR,
     STAGES,
@@ -13,18 +16,30 @@ from .worker_scaling.fake_pipeline import (
     stage_delay,
     stage_fails,
 )
+from .worker_scaling.load import _github_push, _post_collect
 from .worker_scaling.metrics import (
     company_overlap,
     describe,
+    duplicate_processing,
+    fault_metrics,
     job_metrics,
     lock_wait_summary,
     median_summary,
     percentile,
+    queued_duplicates,
+    request_summary,
     scaling,
     worker_metrics,
 )
 from .worker_scaling.report import markdown_table
-from .worker_scaling.seed import SKEW_FACTOR, company_weights, seed
+from .worker_scaling.seed import (
+    FAULT_TARGET_FACTOR,
+    SKEW_FACTOR,
+    company_weights,
+    fault_target_factor,
+    seed,
+    seed_two_sources,
+)
 
 
 def job(company, started, completed, status='SUCCEEDED', created=0.0, job_id=None):
@@ -146,6 +161,117 @@ class CompanyOverlapTests(unittest.TestCase):
         self.assertEqual(result['pairs'], 0)
 
 
+def queued(company, created, started, connection=10, kind='COLLECT'):
+    return {
+        **job(company, started, None if started is None else started + 1.0, created=created),
+        'connection': connection,
+        'kind': kind,
+    }
+
+
+class QueuedDuplicatesTests(unittest.TestCase):
+    def test_counts_queued_jobs_waiting_at_the_same_time(self):
+        result = queued_duplicates([
+            queued(1, 0.0, 5.0), queued(1, 1.0, 6.0), queued(1, 2.0, 3.0),
+        ])
+
+        self.assertEqual(result['max_queued'], 3)
+        self.assertEqual(result['keys_with_extra'], 1)
+        self.assertEqual(result['jobs_per_key_max'], 3)
+
+    def test_next_job_queued_after_start_is_not_a_duplicate(self):
+        result = queued_duplicates([queued(1, 0.0, 2.0), queued(1, 2.0, 4.0)])
+
+        self.assertEqual(result['max_queued'], 1)
+        self.assertEqual(result['keys_with_extra'], 0)
+
+    def test_connection_and_kind_are_separate_targets(self):
+        result = queued_duplicates([
+            queued(1, 0.0, 5.0, connection=10),
+            queued(1, 0.0, 5.0, connection=11),
+            queued(1, 0.0, 5.0, connection=10, kind='PROCESS'),
+        ])
+
+        self.assertEqual((result['keys'], result['max_queued']), (3, 1))
+
+    def test_job_that_never_started_stays_queued(self):
+        result = queued_duplicates([queued(1, 0.0, None), queued(1, 10.0, 11.0)])
+
+        self.assertEqual(result['max_queued'], 2)
+
+
+class DuplicateProcessingTests(unittest.TestCase):
+    def test_counts_documents_classified_more_than_once(self):
+        events = [
+            {'type': 'stage', 'stage': 'classify', 'documents': [1, 2, 3]},
+            {'type': 'stage', 'stage': 'classify', 'documents': [2, 3]},
+            {'type': 'stage', 'stage': 'classify', 'documents': [3]},
+            {'type': 'stage', 'stage': 'draft'},
+            {'type': 'job', 'documents': [1]},
+        ]
+
+        self.assertEqual(
+            duplicate_processing(events),
+            {'documents': 3, 'duplicate_documents': 2, 'extra_processings': 3},
+        )
+
+    def test_failed_classification_is_a_retry_not_a_duplicate(self):
+        events = [
+            {'type': 'stage', 'stage': 'classify', 'documents': [1], 'failed': True},
+            {'type': 'stage', 'stage': 'classify', 'documents': [1]},
+        ]
+
+        self.assertEqual(duplicate_processing(events)['extra_processings'], 0)
+
+    def test_request_summary(self):
+        records = [
+            {'path': 'api_slack', 'job': 1},
+            {'path': 'api_slack', 'job': 2},
+            {'path': 'webhook_github', 'job': 1},
+            {'path': 'api_github', 'job': None, 'error': 'boom'},
+        ]
+
+        self.assertEqual(request_summary(records), {
+            'total': 4,
+            'by_path': {'api_github': 1, 'api_slack': 2, 'webhook_github': 1},
+            'errors': 1,
+            'distinct_jobs': 2,
+        })
+
+
+class FaultMetricsTests(unittest.TestCase):
+    def test_live_worker_overwrites_a_reaped_job(self):
+        jobs = [job(1, 0.0, 30.0, job_id=7)]
+        events = [
+            {'type': 'reap', 'job': 7, 'time': 12.0},
+            {'type': 'job', 'job': 7, 'start': 0.0, 'end': 30.0},
+        ]
+
+        result = fault_metrics(jobs, events, None, stale_seconds=10.0)
+
+        self.assertEqual(
+            (result['reaped'], result['finished_after_reap'], result['overwritten']), (1, 1, 1)
+        )
+        self.assertEqual(result['reap_delay_seconds'], 2.0)
+        self.assertIsNone(result['stuck_seconds'])
+
+    def test_killed_worker_job_stays_running_until_reaped(self):
+        jobs = [job(1, 0.0, 15.0, status='FAILED', job_id=7)]
+        events = [{'type': 'reap', 'job': 7, 'time': 15.0}]
+        fault = {'kind': 'kill', 'worker': 0, 'job': 7, 'at': 1.0}
+
+        result = fault_metrics(jobs, events, fault, stale_seconds=10.0)
+
+        self.assertEqual((result['finished_after_reap'], result['overwritten']), (0, 0))
+        self.assertEqual(result['stuck_seconds'], 14.0)
+        self.assertEqual(result['reap_delay_seconds'], 5.0)
+
+    def test_nothing_reaped(self):
+        result = fault_metrics([job(1, 0.0, 1.0, job_id=1)], [], None, stale_seconds=10.0)
+
+        self.assertEqual((result['reaped'], result['reap_delay_seconds']), (0, None))
+
+
 class WorkerMetricsTests(unittest.TestCase):
     def test_counts_jobs_per_worker_and_usage(self):
         events = [
@@ -224,6 +350,21 @@ class SummaryTests(unittest.TestCase):
         self.assertIn('| W1 | 1 |', lines[2])
         self.assertIn('| 2.00 | 100.0% |', lines[3])
 
+    def test_markdown_table_has_a_table_per_scenario_group(self):
+        def result(scenario, summary):
+            return {
+                'scenario': scenario, 'workers': 2, 'repeat': 1, 'valid_runs': 1, 'summary': summary,
+            }
+
+        table = markdown_table([
+            result('W3-kill', {'faults.reaped': 1, 'faults.stuck_seconds': 14.0}),
+            result('W2', {'requests.total': 800, 'jobs.total': 640, 'jobs.queued_duplicates.max_queued': 48}),
+        ])
+        consistency, fault = table.split('\n\n')
+
+        self.assertIn('| W2 | 2 | 1/1 | 800 | 640 | 48 |', consistency)
+        self.assertIn('| W3-kill | 2 | 1/1 | 1 | - | - | 14.00 |', fault)
+
 
 class FakePipelineRandomnessTests(unittest.TestCase):
     def test_delay_is_deterministic_and_within_jitter(self):
@@ -264,6 +405,15 @@ class SeedPlanTests(unittest.TestCase):
     def test_unknown_scenario(self):
         with self.assertRaises(ValueError):
             company_weights('W9', 3)
+
+    def test_fault_target_runs_first(self):
+        self.assertEqual(company_weights('W3-kill', 3), [FAULT_TARGET_FACTOR, 1.0, 1.0])
+        self.assertEqual(company_weights('W3-long', 2, target_factor=15.0), [15.0, 1.0])
+
+    # Job 하나의 기준 지연이 2초이고 STALE 이 10초면 긴 Job 은 30초가 되어야 한다.
+    def test_long_job_runs_three_times_stale(self):
+        self.assertEqual(fault_target_factor('long', 10.0, 2.0), 15.0)
+        self.assertEqual(fault_target_factor('kill', 10.0, 2.0), FAULT_TARGET_FACTOR)
 
 
 class BenchDatabaseGuardTests(unittest.TestCase):
@@ -317,6 +467,27 @@ class HarnessWiringTests(TestCase):
 
         self.assertFalse(RawDocument.objects.exclude(classifier_version=CLASSIFIER_VERSION).exists())
 
+    # 한 번 처리한 회사에 Job 이 또 오면 실제 코드처럼 할 일이 없다고 보고 AI 단계를 건너뛰어야 한다.
+    def test_second_job_of_a_processed_company_skips_the_ai_stages(self):
+        from companies.models import Company
+        from sources.ingestion import has_pending_work
+        from sources.models import IngestionJob
+
+        companies = seed(company_weights('W1', 1), documents_per_company=2)
+        self.drain(companies)
+        company = Company.objects.get()
+        self.assertFalse(has_pending_work(company))
+
+        first = IngestionJob.objects.get()
+        IngestionJob.objects.create(
+            company=company, connection=first.connection, kind=IngestionJob.Kind.PROCESS,
+            item_ids=first.item_ids,
+        )
+        processed, events = self.drain(companies)
+
+        self.assertEqual(processed, 1)
+        self.assertEqual([event['type'] for event in events], ['job_start', 'job'])
+
     def test_injected_errors_make_jobs_partial(self):
         from sources.models import IngestionJob
 
@@ -336,3 +507,57 @@ class HarnessWiringTests(TestCase):
         pipeline = FakePipeline(self.config({}), 0, log)
         with patched_worker(pipeline, log, 0):
             self.assertEqual(worker._run_schedule(None), [])
+
+    # W2 요청은 실제 수집 API 뷰와 GitHub 웹훅 처리 함수를 탄다. 만들어진 COLLECT Job 은 Slack·GitHub 를
+    # 부르지 않고 가짜 수집 단계를 거쳐 실제 처리 경로로 이어져야 한다.
+    @override_settings(INGESTION_RUN_INLINE=False)
+    def test_w2_requests_create_collect_jobs_that_run_without_external_calls(self):
+        from accounts.models import User
+        from sources.models import IngestionJob, RawDocument
+
+        companies = seed_two_sources(1, documents_per_item=1)
+        company_id, company = next(iter(companies.items()))
+
+        status, job_id = _post_collect(User.objects.get(id=company['owner']), int(company_id), 'SLACK')
+        pushed = _github_push(company)
+
+        self.assertEqual(status, 202)
+        self.assertEqual(
+            IngestionJob.objects.get(id=job_id).item_ids, [company['items']['SLACK']]
+        )
+        self.assertEqual(pushed.item_ids, [company['items']['GITHUB']])
+
+        processed, events = self.drain(companies)
+
+        self.assertEqual(processed, 2)
+        self.assertEqual(
+            set(IngestionJob.objects.values_list('kind', 'status')),
+            {(IngestionJob.Kind.COLLECT, IngestionJob.Status.SUCCEEDED)},
+        )
+        collects = [event for event in events if event.get('stage') == COLLECT_STAGE]
+        self.assertEqual(len(collects), 2)
+        classified = [
+            document for event in events if event.get('stage') == 'classify'
+            for document in event['documents']
+        ]
+        self.assertEqual(sorted(classified), sorted(RawDocument.objects.values_list('id', flat=True)))
+
+    # W3 는 reaper 만 켠다. reaper 가 정리한 Job 은 나중에 상태가 덮어써져도 기록으로 남아야 한다.
+    def test_reaper_only_schedule_records_reaped_jobs(self):
+        from sources import worker
+        from sources.models import IngestionJob
+
+        seed(company_weights('W1', 1), documents_per_company=1)
+        job = IngestionJob.objects.get()
+        job.status = IngestionJob.Status.RUNNING
+        job.started_at = timezone.now() - timedelta(seconds=20)
+        job.save(update_fields=['status', 'started_at'])
+
+        log = MemoryLog()
+        pipeline = FakePipeline(self.config({}), 0, log)
+        with patched_worker(pipeline, log, 0, reaper=(10.0, 1.0)):
+            self.assertEqual(worker._run_schedule(timezone.now()), [])
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, IngestionJob.Status.FAILED)
+        self.assertEqual([(event['type'], event['job']) for event in log.events], [('reap', job.id)])
