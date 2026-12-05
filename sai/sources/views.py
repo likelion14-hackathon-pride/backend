@@ -32,6 +32,7 @@ from config.pagination import (
 from handbook.models import CompanyScope
 
 from .models import Connection, IngestionJob, Item
+from .queue import enqueue_job
 from .queries import channels_for, connections_for, extracted_counts, messages_in
 from .serializers import (
     AvailableChannelListSerializer,
@@ -415,12 +416,8 @@ class SourceFileListCreateView(APIView):
                 serializer.validated_data['size'],
                 scope=scope,
             )
-            job = IngestionJob.objects.create(
-                company=company,
-                connection=item.connection,
-                kind=IngestionJob.Kind.COLLECT,
-                item_ids=[item.id],
-            )
+            # 여러 파일을 잇달아 올리면 대기 중인 수집 작업 하나로 합친다.
+            job = enqueue_job(company, item.connection, IngestionJob.Kind.COLLECT, [item.id])
             if settings.INGESTION_RUN_INLINE:
                 drain(limit=1)
                 job.refresh_from_db()
@@ -900,9 +897,9 @@ class IngestionJobListCreateView(APIView):
             scope = _local_file_scope(company, serializer.validated_data.get('scope'))
             items.update(scope=scope, is_scope_confirmed=True)
 
-        job = IngestionJob.objects.create(
-            company=company, connection=connection, item_ids=item_ids
-        )
+        # 수집 버튼을 연타하거나 요청이 재시도돼도 같은 연결의 대기 작업은 하나다. 이미 있으면 그 작업에
+        # 이번 item 을 합쳐서 돌려준다. 클라이언트는 응답의 작업 id 로 진행률을 본다.
+        job = enqueue_job(company, connection, IngestionJob.Kind.COLLECT, item_ids)
 
         # 수집 한 번에 LLM 호출이 수십 번 나간다. 요청 안에서 처리하면 타임아웃이다.
         # 워커(manage.py run_jobs)가 큐에서 꺼내 처리하고, 클라이언트는 진행률을 폴링한다.

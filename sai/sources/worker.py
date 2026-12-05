@@ -2,8 +2,8 @@ import logging
 import time
 from datetime import timedelta
 
-from django.db import transaction
-from django.db.models import Q
+from django.db import IntegrityError, transaction
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from cards.todos import purge_done
@@ -13,6 +13,7 @@ from .github_ingestion import run_github_ingestion
 from .ingestion import run_ingestion
 from .local_ingestion import run_local_ingestion
 from .models import Connection, IngestionJob, Item
+from .queue import RUNNING_CONSTRAINT, violated_constraint
 from .scheduling import enqueue_due_jobs
 
 logger = logging.getLogger(__name__)
@@ -21,6 +22,10 @@ IDLE_SECONDS = 3
 
 # 밀린 작업을 큐에 넣는 주기. 큐 확인만큼 자주 할 일이 아니다.
 SCHEDULE_EVERY = timedelta(seconds=60)
+
+# 같은 회사 작업을 두고 다른 워커와 부딪혔을 때 다시 고르는 횟수. 한 번 지면 그 회사는 RUNNING 이 보여서
+# 건너뛰므로, 회사가 다른 워커 수만큼 연달아 부딪히지 않는 한 두 번째에 끝난다.
+CLAIM_ATTEMPTS = 3
 
 # 이보다 오래 RUNNING 인 작업은 워커가 죽은 것으로 본다.
 # 채널이 많으면 수집만 몇 분 걸리므로 넉넉히 잡는다.
@@ -48,22 +53,42 @@ def reap_stale_jobs(now=None):
 
 
 # skip_locked 덕분에 워커를 여러 개 띄워도 같은 작업을 두 번 잡지 않는다.
+#
+# 한 회사의 작업은 하나씩만 돈다(uniq_running_job_per_company). 실행 중인 회사의 작업은 처음부터 고르지 않는다.
+# 다만 두 워커가 같은 회사의 서로 다른 작업을 동시에 고르면, 둘 다 상대의 RUNNING 이 커밋되기 전이라 이 조건을
+# 통과한다. 그때는 인덱스가 늦은 쪽의 UPDATE 를 앞쪽 커밋까지 기다리게 했다가 실패시킨다. 진 쪽은 롤백하고
+# 다시 고르는데, 이번에는 상대의 RUNNING 이 보이므로 그 회사를 건너뛰고 다른 회사 작업을 집는다.
 def claim_job():
-    with transaction.atomic():
-        job = (
-            IngestionJob.objects.select_for_update(skip_locked=True)
-            .filter(status=IngestionJob.Status.QUEUED)
-            .order_by('id')
-            .first()
-        )
-        if job is None:
-            return None
+    for _ in range(CLAIM_ATTEMPTS):
+        try:
+            with transaction.atomic():
+                running = IngestionJob.objects.filter(
+                    company_id=OuterRef('company_id'),
+                    status=IngestionJob.Status.RUNNING,
+                )
+                job = (
+                    IngestionJob.objects.select_for_update(skip_locked=True)
+                    .filter(~Exists(running), status=IngestionJob.Status.QUEUED)
+                    .order_by('id')
+                    .first()
+                )
+                if job is None:
+                    return None
 
-        job.status = IngestionJob.Status.RUNNING
-        job.started_at = timezone.now()
-        job.save(update_fields=['status', 'started_at'])
+                job.status = IngestionJob.Status.RUNNING
+                job.started_at = timezone.now()
+                job.save(update_fields=['status', 'started_at'])
 
-    return job
+            return job
+        except IntegrityError as error:
+            if violated_constraint(error) != RUNNING_CONSTRAINT:
+                raise
+            logger.info(
+                '같은 회사 작업이 먼저 시작돼 다시 고릅니다 job=%s company=%s',
+                job.id, job.company_id,
+            )
+
+    return None
 
 
 def _fail(job, code):
