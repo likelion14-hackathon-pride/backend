@@ -34,7 +34,15 @@ from .github_webhook import handle_github_event
 from .models import Connection, Identity, IngestionJob, Item, RawDocument
 from .queue import enqueue_job
 from .scheduling import enqueue_due_jobs
-from .worker import STALE_AFTER, claim_job, reap_stale_jobs, run_job, work_forever
+from .worker import (
+    SCHEDULE_LOCK_KEY,
+    STALE_AFTER,
+    claim_job,
+    reap_stale_jobs,
+    run_job,
+    run_schedule,
+    work_forever,
+)
 
 # 스레드가 출발선에 모일 때까지 기다리는 최대 시간. 넘으면 테스트 자체가 잘못된 것이다.
 START_TIMEOUT = 10
@@ -558,11 +566,55 @@ class StaleJobTests(QueueFixtureMixin, TransactionTestCase):
         )
 
 
+def _try_schedule_lock():
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT pg_try_advisory_lock(%s)', [SCHEDULE_LOCK_KEY])
+        acquired = cursor.fetchone()[0]
+        if acquired:
+            cursor.execute('SELECT pg_advisory_unlock(%s)', [SCHEDULE_LOCK_KEY])
+
+    return acquired
+
+
+def schedule_lock_is_free():
+    """다른 프로세스(연결)가 지금 스케줄 잠금을 잡을 수 있는가."""
+    other = Background(_try_schedule_lock)
+    other.join()
+    if other.error:
+        raise other.error
+
+    return other.result
+
+
+@contextmanager
+def schedule_running_elsewhere():
+    """다른 프로세스가 스케줄 한 바퀴를 도는 중인 상태. 다른 연결에서 같은 advisory lock 을 쥐고 있는다."""
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT pg_advisory_lock(%s)', [SCHEDULE_LOCK_KEY])
+        held.set()
+        release.wait(START_TIMEOUT)
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT pg_advisory_unlock(%s)', [SCHEDULE_LOCK_KEY])
+
+    holder = Background(hold)
+    if not held.wait(START_TIMEOUT):
+        raise RuntimeError('잠금을 잡지 못했습니다')
+    try:
+        yield
+    finally:
+        release.set()
+        holder.join()
+
+
 @tag('concurrency')
 class ScheduleRaceTests(TransactionTestCase):
-    # T8. 스케줄러가 Worker 루프 안에 있어 Worker N개는 스케줄러 N개다.
-    # 답장 회수가 겹치면 같은 질문에 Slack 조회와 판정 LLM 호출이 중복된다.
-    @known_violation
+    # T8. 스케줄을 포함한 Worker(run_jobs 기본값) 두 개가 동시에 큐가 비어도 한 바퀴는 한쪽만 돈다.
+    # 예전에는 둘 다 돌아 같은 질문에 Slack 조회와 판정 LLM 호출이 중복됐다.
+    # 먼저 잠금을 잡은 쪽이 답장 회수에서 상대를 기다리는 동안, 상대는 잠금을 못 잡고 이번 주기를 건너뛴다.
     def test_schedule_runs_once_when_two_workers_go_idle_together(self):
         point = Rendezvous(2)
 
@@ -579,6 +631,38 @@ class ScheduleRaceTests(TransactionTestCase):
         self.assertEqual(
             collect_mock.call_count, 1, f'답장 회수가 {collect_mock.call_count}번 실행됨'
         )
+
+    # 스케줄러를 실수로 둘 띄웠거나 스케줄을 포함한 Worker 와 함께 돌 때. 기다리지 않고 이번 주기를 건너뛴다.
+    def test_round_is_skipped_while_another_process_runs_it(self):
+        with patch('sources.worker._run_schedule', return_value=[]) as schedule:
+            with schedule_running_elsewhere():
+                self.assertIsNone(run_schedule(timezone.now()))
+                schedule.assert_not_called()
+
+            self.assertEqual(run_schedule(timezone.now()), [])
+            schedule.assert_called_once()
+
+    # 한 바퀴가 실패해도 잠금을 풀어 다음 주기를 막지 않는다.
+    def test_lock_is_released_when_a_round_fails(self):
+        with patch('sources.worker._run_schedule', side_effect=RuntimeError('boom')):
+            with self.assertRaises(RuntimeError):
+                run_schedule(timezone.now())
+
+        self.assertTrue(schedule_lock_is_free())
+
+    # 세션 잠금이라 한 바퀴가 끝나면 바로 풀린다. 쥐고 있으면 다음 주기의 다른 프로세스가 영영 못 돈다.
+    def test_lock_is_held_only_during_the_round(self):
+        during = []
+
+        def round_(now):
+            during.append(schedule_lock_is_free())
+            return []
+
+        with patch('sources.worker._run_schedule', side_effect=round_):
+            run_schedule(timezone.now())
+
+        self.assertEqual(during, [False])
+        self.assertTrue(schedule_lock_is_free())
 
 
 # T9. 회사 배타가 필요한 근거. 같은 회사 처리를 두 Worker 가 동시에 하면 생기는 일을 그대로 단언한다.
