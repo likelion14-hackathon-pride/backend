@@ -246,11 +246,37 @@ class WorkerTests(TestCase):
 
     # --- 큐 비우기 ---
 
+    # 가장 오래된 작업이라도 그 회사 작업이 이미 돌고 있으면 건너뛰고 다른 회사 작업을 집는다.
+    def test_claim_skips_a_company_with_a_running_job(self):
+        running = self.job(status=IngestionJob.Status.RUNNING)
+        waiting = self.job()
+        other = Company.objects.create(name='다른회사', code='TESTCODE2')
+        other_connection = Connection.objects.create(
+            company=other, kind=Connection.Kind.SLACK, bot_token='xoxb-other'
+        )
+        other_item = Item.objects.create(
+            company=other, connection=other_connection, external_id='C900', label='#general'
+        )
+        other_job = IngestionJob.objects.create(company=other, item_ids=[other_item.id])
+
+        self.assertEqual(claim_job(), other_job)
+        self.assertIsNone(claim_job())
+
+        running.status = IngestionJob.Status.SUCCEEDED
+        running.save(update_fields=['status'])
+        self.assertEqual(claim_job(), waiting)
+
     def test_drain_processes_all(self):
         self.job()
         self.job()
 
-        with patch('sources.worker.run_ingestion'):
+        # 실제 runner 는 작업을 끝낸다. RUNNING 으로 남겨 두면 같은 회사의 다음 작업은 집지 않는다.
+        def finish(job, connection):
+            job.status = IngestionJob.Status.SUCCEEDED
+            job.save(update_fields=['status'])
+            return job
+
+        with patch('sources.worker.run_ingestion', side_effect=finish):
             processed = drain()
 
         self.assertEqual(processed, 2)
