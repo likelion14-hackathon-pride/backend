@@ -36,19 +36,30 @@ def _nt_process_call(name, pid):
         kernel32.CloseHandle(handle)
 
 
+# Popen 으로 띄운 프로세스가 Worker 인터프리터라는 보장이 없다. Windows venv 의 python.exe 는 실제 인터프리터를
+# 자식으로 띄우는 런처라서 런처를 멈춰도 Worker 는 계속 돈다. Worker 가 준비 파일에 남긴 자기 pid 를 쓴다.
+def worker_pid(run_dir, worker_id):
+    return int((run_dir / f'ready-w{worker_id}').read_text(encoding='utf-8'))
+
+
 # Windows 에는 SIGSTOP 이 없다. 같은 효과를 내는 NtSuspendProcess 를 쓴다.
-def suspend(process):
+def suspend(pid):
     if sys.platform == 'win32':
-        _nt_process_call('NtSuspendProcess', process.pid)
+        _nt_process_call('NtSuspendProcess', pid)
     else:
-        os.kill(process.pid, signal.SIGSTOP)
+        os.kill(pid, signal.SIGSTOP)
 
 
-def resume(process):
+def resume(pid):
     if sys.platform == 'win32':
-        _nt_process_call('NtResumeProcess', process.pid)
+        _nt_process_call('NtResumeProcess', pid)
     else:
-        os.kill(process.pid, signal.SIGCONT)
+        os.kill(pid, signal.SIGCONT)
+
+
+# Windows 의 os.kill 은 TerminateProcess 를 부른다. POSIX 는 SIGKILL. 어느 쪽이든 종료 처리 코드가 전혀 돌지 않는다.
+def terminate(pid):
+    os.kill(pid, signal.SIGTERM if sys.platform == 'win32' else signal.SIGKILL)
 
 
 def _read_events(run_dir):
@@ -69,10 +80,9 @@ class FaultInjector:
     """W3 장애. 대상 회사의 Job 이 시작되면 after 초 뒤 그 Job 을 돌리는 Worker 를 강제 종료(kill)하거나
     pause_seconds 동안 멈췄다가(pause) 다시 돌린다. long 은 장애를 넣지 않는다(긴 Job 만으로 재현)."""
 
-    def __init__(self, kind, run_dir, processes, target_company, after, pause_seconds, timeout):
+    def __init__(self, kind, run_dir, target_company, after, pause_seconds, timeout):
         self.kind = kind
         self.run_dir = run_dir
-        self.processes = processes
         self.target_company = target_company
         self.after = after
         self.pause_seconds = pause_seconds
@@ -112,28 +122,28 @@ class FaultInjector:
             if self._stop.wait(self.after):
                 return
 
-            process, _ = self.processes[target['worker']]
+            pid = worker_pid(self.run_dir, target['worker'])
             record = {
                 'kind': self.kind,
                 'worker': target['worker'],
+                'pid': pid,
                 'job': target['job'],
                 'company': target['company'],
             }
             if self.kind == 'kill':
                 record['at'] = time.time()
-                # Windows 는 TerminateProcess, POSIX 는 SIGKILL. 종료 처리 코드가 전혀 돌지 않는다.
-                process.kill()
+                terminate(pid)
                 self.record = record
                 return
 
             record['at'] = time.time()
-            suspend(process)
+            suspend(pid)
             self.record = record
             try:
                 self._stop.wait(self.pause_seconds)
             finally:
                 # 멈춘 채로 두면 Worker 가 끝나지 않아 측정이 시간 초과로 끝난다.
-                resume(process)
+                resume(pid)
                 record['resumed_at'] = time.time()
         except Exception as exc:  # 측정 보조 스레드라 실행 자체를 멈추지 않는다. 결과에서 무효로 처리한다.
             self.error = repr(exc)

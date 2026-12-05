@@ -190,6 +190,25 @@ def request_summary(records):
 
 # W3: reaper 가 정리한 Job 과 그 뒤에 일어난 일. events 는 Worker 기록(job_start, job, reap),
 # fault 는 runner 가 넣은 장애 기록이다. 시각은 모두 측정 시작부터의 초다.
+# 장애가 실제로 대상 Worker 에 걸렸는지 본다. kill 이면 대상 Job 을 끝내지 못해야 하고, pause 면 재개한 뒤에 끝내야 한다.
+# 멈춘 동안 끝났다면 Worker 가 아닌 다른 프로세스(예: 런처)를 멈춘 것이다. 장애가 없으면 None.
+def fault_applied(fault, events):
+    if fault is None:
+        return None
+    end = next(
+        (
+            event['end'] for event in events
+            if event.get('type') == 'job'
+            and event['job'] == fault['job'] and event['worker'] == fault['worker']
+        ),
+        None,
+    )
+    if fault['kind'] == 'kill':
+        return end is None
+
+    return end is not None and end >= fault['resumed_at']
+
+
 def fault_metrics(jobs, events, fault, stale_seconds):
     jobs_by_id = {job['id']: job for job in jobs}
     finished = {event['job']: event for event in events if event.get('type') == 'job'}
@@ -221,6 +240,7 @@ def fault_metrics(jobs, events, fault, stale_seconds):
 
     return {
         'fault': fault,
+        'applied': fault_applied(fault, events),
         'reaped': len(details),
         'finished_after_reap': sum(1 for item in details if item['finished_after_reap']),
         # reaper 가 FAILED 로 정리했는데 최종 상태가 FAILED 가 아니면 원래 Worker 가 덮어쓴 것이다.
