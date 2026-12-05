@@ -338,7 +338,7 @@ def run_once(options, run_dir):
         if options.fault:
             # 첫 번째 회사(가장 먼저 claim 되는 Job)가 장애 대상이다.
             injector = FaultInjector(
-                options.fault, run_dir, processes, int(next(iter(companies))),
+                options.fault, run_dir, int(next(iter(companies))),
                 options.fault_after, options.pause_seconds, READY_TIMEOUT_SECONDS,
             ).start()
         _wait_finished(processes, options.timeout)
@@ -392,6 +392,8 @@ def run_once(options, run_dir):
         }
         if injector.error or (options.fault != 'long' and fault is None):
             problems.append(f'장애 주입: {injector.error or "실행되지 않음"}')
+        elif fault and not result['faults']['applied']:
+            problems.append('장애 주입: 대상 Worker 가 멈추거나 종료되지 않음')
         if fault and fault['kind'] == 'kill':
             killed.add(fault['worker'])
 

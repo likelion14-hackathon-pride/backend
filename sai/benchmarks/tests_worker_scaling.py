@@ -1,5 +1,10 @@
+import subprocess
+import sys
+import tempfile
+import time
 import unittest
 from datetime import timedelta
+from pathlib import Path
 
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -16,11 +21,13 @@ from .worker_scaling.fake_pipeline import (
     stage_delay,
     stage_fails,
 )
+from .worker_scaling.faults import resume, suspend, terminate, worker_pid
 from .worker_scaling.load import _github_push, _post_collect
 from .worker_scaling.metrics import (
     company_overlap,
     describe,
     duplicate_processing,
+    fault_applied,
     fault_metrics,
     job_metrics,
     lock_wait_summary,
@@ -270,6 +277,80 @@ class FaultMetricsTests(unittest.TestCase):
         result = fault_metrics([job(1, 0.0, 1.0, job_id=1)], [], None, stale_seconds=10.0)
 
         self.assertEqual((result['reaped'], result['reap_delay_seconds']), (0, None))
+        self.assertIsNone(result['applied'])
+
+    def test_kill_is_applied_only_if_the_target_job_never_finishes(self):
+        fault = {'kind': 'kill', 'worker': 1, 'job': 7, 'at': 1.0}
+        other_worker = {'type': 'job', 'worker': 0, 'job': 7, 'start': 20.0, 'end': 22.0}
+        same_worker = {'type': 'job', 'worker': 1, 'job': 7, 'start': 0.0, 'end': 2.0}
+
+        self.assertTrue(fault_applied(fault, [other_worker]))
+        self.assertFalse(fault_applied(fault, [same_worker]))
+
+    def test_pause_is_applied_only_if_the_target_job_ends_after_resume(self):
+        fault = {'kind': 'pause', 'worker': 1, 'job': 7, 'at': 1.0, 'resumed_at': 21.0}
+
+        def ended_at(end):
+            return [{'type': 'job', 'worker': 1, 'job': 7, 'start': 0.0, 'end': end}]
+
+        self.assertTrue(fault_applied(fault, ended_at(30.0)))
+        # 멈춘 동안 Job 이 끝났다면 Worker 가 아닌 프로세스를 멈춘 것이다.
+        self.assertFalse(fault_applied(fault, ended_at(10.0)))
+        self.assertFalse(fault_applied(fault, []))
+
+
+# 1초마다 50번 남짓 파일에 한 글자씩 덧붙이는 Worker 대역. 준비 파일에 자기 pid 를 남기는 것은 실제 Worker 와 같다.
+TICKING_CHILD = '''
+import os, sys, time
+from pathlib import Path
+run_dir = Path(sys.argv[1])
+with open(run_dir / 'ticks', 'a') as ticks:
+    (run_dir / 'ready-w0').write_text(str(os.getpid()), encoding='utf-8')
+    while True:
+        ticks.write('.')
+        ticks.flush()
+        time.sleep(0.02)
+'''
+
+
+class FaultProcessTests(unittest.TestCase):
+    """장애는 Popen 이 아니라 Worker 인터프리터에 걸려야 한다. Windows venv 의 python.exe 는 인터프리터를
+    자식으로 띄우는 런처라서, 런처를 멈추면 Worker 는 그대로 돈다(첫 W3-pause 측정이 이렇게 무효가 됐다)."""
+
+    def _wait_until(self, condition, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if condition():
+                return
+            time.sleep(0.02)
+        self.fail('시간 초과')
+
+    def test_pause_and_kill_reach_the_worker_interpreter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory)
+            ticks = run_dir / 'ticks'
+            process = subprocess.Popen([sys.executable, '-c', TICKING_CHILD, directory])
+            try:
+                self._wait_until(lambda: (run_dir / 'ready-w0').exists() and ticks.exists())
+                self._wait_until(lambda: (run_dir / 'ready-w0').read_text(encoding='utf-8'))
+                pid = worker_pid(run_dir, 0)
+
+                suspend(pid)
+                try:
+                    time.sleep(0.2)
+                    paused = ticks.stat().st_size
+                    time.sleep(0.5)
+                    self.assertEqual(ticks.stat().st_size, paused)
+                finally:
+                    resume(pid)
+                self._wait_until(lambda: ticks.stat().st_size > paused)
+
+                terminate(pid)
+                process.wait(timeout=10)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
 
 
 class WorkerMetricsTests(unittest.TestCase):
