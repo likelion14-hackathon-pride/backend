@@ -10,6 +10,7 @@ Worker 가 여러 개일 때 지켜야 할 불변식을 실제 PostgreSQL 에서
 """
 import os
 import threading
+import time
 from contextlib import contextmanager
 from datetime import timedelta
 from types import SimpleNamespace
@@ -31,6 +32,7 @@ from handbook.services import seed_default_scopes
 
 from .github_webhook import handle_github_event
 from .models import Connection, Identity, IngestionJob, Item, RawDocument
+from .queue import enqueue_job
 from .scheduling import enqueue_due_jobs
 from .worker import STALE_AFTER, claim_job, reap_stale_jobs, run_job, work_forever
 
@@ -183,6 +185,72 @@ def blocking_pipeline():
         yield entered, release
 
 
+@contextmanager
+def hold_first_saves(parties, when):
+    """when(instance, update_fields) 에 맞는 Job 저장 중 처음 parties 번은 서로를 기다린다.
+    재시도하는 저장은 기다리지 않아서 진 쪽이 바로 다시 고를 수 있다."""
+    original = IngestionJob.save
+    point = Rendezvous(parties)
+    lock = threading.Lock()
+    remaining = [parties]
+
+    def save(instance, *args, **kwargs):
+        if when(instance, kwargs.get('update_fields')):
+            with lock:
+                hold = remaining[0] > 0
+                remaining[0] -= 1
+            if hold:
+                point.wait()
+        return original(instance, *args, **kwargs)
+
+    with patch.object(IngestionJob, 'save', save):
+        yield
+
+
+@contextmanager
+def pause_save(when):
+    """when 에 맞는 Job 저장 직전에 멈춘다. 트랜잭션과 행 잠금을 쥔 채로 멈춘다.
+    paused 가 켜지면 멈춘 것이고 resume 으로 풀어 준다."""
+    original = IngestionJob.save
+    paused = threading.Event()
+    resume = threading.Event()
+
+    def save(instance, *args, **kwargs):
+        if when(instance, kwargs.get('update_fields')):
+            paused.set()
+            resume.wait(START_TIMEOUT)
+        return original(instance, *args, **kwargs)
+
+    with patch.object(IngestionJob, 'save', save):
+        yield paused, resume
+
+
+# claim_job 이 고른 Job 을 RUNNING 으로 바꾸는 저장
+def claiming(instance, update_fields):
+    return instance.status == Status.RUNNING and update_fields == ['status', 'started_at']
+
+
+# enqueue_job 이 대기 Job 에 item 을 합치는 저장
+def merging(instance, update_fields):
+    return update_fields == ['item_ids']
+
+
+def wait_for_lock_waiter(timeout=START_TIMEOUT):
+    """다른 연결이 잠금을 기다리기 시작할 때까지 기다린다. 기다리는 연결이 생기면 True."""
+    deadline = time.monotonic() + timeout
+    with connection.cursor() as cursor:
+        while time.monotonic() < deadline:
+            cursor.execute(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            )
+            if cursor.fetchone()[0]:
+                return True
+            time.sleep(0.02)
+
+    return False
+
+
 class QueueFixtureMixin:
     def setUp(self):
         self.company = Company.objects.create(name='에코랩', code='RACE0001')
@@ -210,6 +278,15 @@ class QueueFixtureMixin:
             company=self.company, connection=connection, kind=kind, status=Status.QUEUED
         )
 
+    def other_company_channel(self):
+        other = Company.objects.create(name='다른회사', code='RACE0002')
+        other_slack = Connection.objects.create(
+            company=other, kind=Connection.Kind.SLACK, bot_token='xoxb-other'
+        )
+        return Item.objects.create(
+            company=other, connection=other_slack, external_id='C900', label='#general'
+        )
+
 
 # I3: 같은 (회사, 연결, 종류)의 QUEUED Job 은 최대 1개이고, 추가 요청은 병합된다.
 @tag('concurrency')
@@ -218,7 +295,6 @@ class JobCreationRaceTests(QueueFixtureMixin, TransactionTestCase):
     REQUESTS_PER_THREAD = 5
 
     # T1. 대표가 수집 버튼을 연타하거나 네트워크가 재시도하는 상황.
-    @known_violation
     @override_settings(INGESTION_RUN_INLINE=False)
     def test_concurrent_collect_requests_leave_one_queued_job(self):
         channels = [self.channel] + [
@@ -261,8 +337,7 @@ class JobCreationRaceTests(QueueFixtureMixin, TransactionTestCase):
         # 병합할 때 요청한 채널이 빠지면 안 된다.
         self.assertEqual(set(queued.get().item_ids), {channel.id for channel in channels})
 
-    # T1. 같은 레포의 push 가 짧은 간격으로 들어오는 상황. 지금은 조회 후 생성이라 동시에 "없음"을 본다.
-    @known_violation
+    # T1. 같은 레포의 push 가 짧은 간격으로 들어오는 상황. 조회 후 생성이면 모두 동시에 "없음"을 보고 만든다.
     def test_concurrent_github_events_leave_one_queued_job(self):
         events = 10
 
@@ -276,7 +351,6 @@ class JobCreationRaceTests(QueueFixtureMixin, TransactionTestCase):
         self.assertEqual(queued.count(), 1, f'이벤트 {events}개에 QUEUED Job {queued.count()}개')
 
     # T1. Worker 마다 스케줄러가 돌아서 주기 Job 생성이 동시에 일어나는 상황.
-    @known_violation
     def test_concurrent_schedulers_enqueue_one_job_per_company(self):
         now = timezone.now()
 
@@ -307,7 +381,6 @@ class ClaimRaceTests(QueueFixtureMixin, TransactionTestCase):
         self.assertEqual(job.status, Status.RUNNING)
 
     # T3. 처리 단계는 회사 전체를 대상으로 한다. 같은 회사 Job 이 겹치면 같은 원문을 함께 처리한다.
-    @known_violation
     def test_same_company_jobs_do_not_run_at_the_same_time(self):
         self.job(self.channel)
         self.job(self.repo)
@@ -321,13 +394,7 @@ class ClaimRaceTests(QueueFixtureMixin, TransactionTestCase):
 
     # T4. 회사 배타가 다른 회사의 병렬 처리를 막으면 안 된다.
     def test_jobs_of_different_companies_run_in_parallel(self):
-        other = Company.objects.create(name='다른회사', code='RACE0002')
-        other_slack = Connection.objects.create(
-            company=other, kind=Connection.Kind.SLACK, bot_token='xoxb-other'
-        )
-        other_channel = Item.objects.create(
-            company=other, connection=other_slack, external_id='C900', label='#general'
-        )
+        other_channel = self.other_company_channel()
         self.job(self.channel)
         self.job(other_channel)
 
@@ -336,12 +403,29 @@ class ClaimRaceTests(QueueFixtureMixin, TransactionTestCase):
         self.assertEqual(errors, [None, None])
         self.assertEqual(
             sorted(claimed.company_id for claimed in results if claimed),
-            sorted([self.company.id, other.id]),
+            sorted([self.company.id, other_channel.company_id]),
         )
         self.assertEqual(IngestionJob.objects.filter(status=Status.RUNNING).count(), 2)
 
+    # T3. 두 Worker 가 같은 회사의 서로 다른 Job 을 동시에 골라 둘 다 "실행 중인 회사 없음"을 통과한 경우.
+    # 늦은 쪽은 uniq_running_job_per_company 에 막혀 롤백하고, 다시 골라 다른 회사 Job 을 집는다.
+    def test_claim_that_loses_the_company_race_takes_another_company(self):
+        # 오래된 순으로 집으므로 같은 회사 Job 두 개를 먼저 만든다. 두 Worker 가 이 둘을 하나씩 고른다.
+        self.job(self.channel)
+        self.job(self.repo)
+        other_job = self.job(self.other_company_channel())
+
+        with hold_first_saves(2, claiming), self.assertLogs('sources.worker', 'INFO') as logs:
+            results, errors = run_concurrently(claim_job, claim_job)
+
+        self.assertEqual(errors, [None, None])
+        self.assertEqual(
+            IngestionJob.objects.filter(company=self.company, status=Status.RUNNING).count(), 1
+        )
+        self.assertIn(other_job, results)
+        self.assertEqual(sum('다시 고릅니다' in line for line in logs.output), 1)
+
     # T5. 회사 Job 이 도는 동안 웹훅이 들어오면 새 Job 은 기다렸다가 앞 Job 이 끝난 뒤 실행돼야 한다.
-    @known_violation
     def test_event_during_running_job_waits_for_it(self):
         running = self.job(self.repo)
         self.assertEqual(claim_job(), running)
@@ -358,6 +442,59 @@ class ClaimRaceTests(QueueFixtureMixin, TransactionTestCase):
         running.status = Status.SUCCEEDED
         running.save(update_fields=['status'])
         self.assertEqual(claim_job(), queued)
+
+
+# T12: 대기 Job 에 item 을 합치는 것과 Worker 가 그 Job 을 가져가는 것이 겹쳐도 합치려던 item 은 빠지지 않는다.
+@tag('concurrency')
+class MergeClaimRaceTests(QueueFixtureMixin, TransactionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.new_channel = Item.objects.create(
+            company=self.company, connection=self.slack, external_id='C002', label='#ops'
+        )
+        self.waiting = enqueue_job(
+            self.company, self.slack, IngestionJob.Kind.COLLECT, [self.channel.id]
+        )
+
+    def enqueue_new_channel(self):
+        return enqueue_job(
+            self.company, self.slack, IngestionJob.Kind.COLLECT, [self.new_channel.id]
+        )
+
+    # Worker 가 먼저 잠갔다. 병합은 Worker 가 커밋할 때까지 기다렸다가, Job 이 RUNNING 이 된 것을 보고
+    # 새 대기 Job 을 만든다. 이미 시작한 Job 에 끼워 넣었다면 새 채널은 이번에도 다음에도 처리되지 않는다.
+    def test_merge_after_claim_creates_a_new_waiting_job(self):
+        with pause_save(claiming) as (paused, resume):
+            worker = Background(claim_job)
+            self.assertTrue(paused.wait(START_TIMEOUT))
+            request = Background(self.enqueue_new_channel)
+            self.assertTrue(wait_for_lock_waiter(), '병합이 Worker 의 행 잠금을 기다리지 않음')
+            resume.set()
+            worker.join()
+            request.join()
+
+        self.assertIsNone(worker.error)
+        self.assertIsNone(request.error)
+        self.assertEqual(worker.result, self.waiting)
+        self.assertEqual(worker.result.item_ids, [self.channel.id])
+        self.assertNotEqual(request.result, self.waiting)
+        self.assertEqual(request.result.status, Status.QUEUED)
+        self.assertEqual(request.result.item_ids, [self.new_channel.id])
+
+    # 병합이 먼저 잠갔다. Worker 는 그 Job 을 건너뛰고, 병합이 끝난 뒤 합친 item 까지 담긴 Job 을 가져간다.
+    def test_claim_after_merge_takes_the_merged_items(self):
+        with pause_save(merging) as (paused, resume):
+            request = Background(self.enqueue_new_channel)
+            self.assertTrue(paused.wait(START_TIMEOUT))
+            self.assertIsNone(claim_job())
+            resume.set()
+            request.join()
+
+        self.assertIsNone(request.error)
+        self.assertEqual(request.result, self.waiting)
+        claimed = claim_job()
+        self.assertEqual(claimed, self.waiting)
+        self.assertEqual(claimed.item_ids, sorted([self.channel.id, self.new_channel.id]))
 
 
 # I4: 소유권을 잃은 Worker 는 Job 상태와 마무리 커밋을 쓰지 못한다.
