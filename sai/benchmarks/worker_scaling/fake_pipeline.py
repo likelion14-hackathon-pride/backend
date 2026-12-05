@@ -26,6 +26,9 @@ INJECTED_ERROR = 'bench_injected_error'
 DEFAULT_COLLECT_SECONDS = 0.3
 COLLECT_STAGE = 'collect'
 
+# 스케줄러 프로세스가 남기는 기록의 worker 값
+SCHEDULER = 'scheduler'
+
 
 # 지연과 오류는 (seed, 회사, 단계)로만 정한다. 어느 Worker 가 집든, Worker 를 몇 개 띄우든 같은 작업량이 된다.
 # random.Random 에 문자열 seed 를 주면 PYTHONHASHSEED 와 무관하게 프로세스마다 같은 값이 나온다.
@@ -247,11 +250,9 @@ def reaper_only_schedule(now):
     return []
 
 
-# Worker 루프는 실제 코드 그대로 두고 AI 단계, 수집, run_job 기록, 스케줄러만 바꾼다.
-# 스케줄러는 Slack 답장 회수와 주기 작업 생성을 부르는데, 측정 대상이 아니고 외부 API 를 부르므로 끈다.
-# reaper 가 (STALE 초, 스케줄 주기 초)로 주어지면 W3 처럼 reaper 만 켜고 두 시간을 줄인다.
-# 실제 기본값은 STALE_AFTER 30분, SCHEDULE_EVERY 60초다.
-def patched_worker(pipeline, log, worker_id, reaper=None):
+# Worker 는 AI 단계, 수집, run_job 기록만 바꾸고 나머지는 실제 코드(run_jobs --no-schedule)를 그대로 돈다.
+# 주기 작업은 Worker 가 아니라 별도 스케줄러 프로세스가 맡는다 (patched_scheduler).
+def patched_worker(pipeline, log, worker_id):
     from sources import worker
 
     stack = ExitStack()
@@ -260,14 +261,20 @@ def patched_worker(pipeline, log, worker_id, reaper=None):
     stack.enter_context(patch.object(
         worker, 'run_job', recording_run_job(worker.run_job, pipeline, log, worker_id)
     ))
-    if reaper is None:
-        stack.enter_context(patch.object(worker, '_run_schedule', lambda now: []))
-        return stack
+
+    return stack
+
+
+# W3 의 스케줄러 프로세스. reaper 만 켜고, (STALE 초, 스케줄 주기 초)로 두 시간을 줄인다.
+# 실제 기본값은 STALE_AFTER 30분, SCHEDULE_EVERY 60초다. 정리한 Job 은 'scheduler' 이름으로 기록한다.
+def patched_scheduler(log, reaper):
+    from sources import worker
 
     stale_seconds, schedule_seconds = reaper
+    stack = ExitStack()
     stack.enter_context(patch.object(worker, 'STALE_AFTER', timedelta(seconds=stale_seconds)))
     stack.enter_context(patch.object(worker, 'SCHEDULE_EVERY', timedelta(seconds=schedule_seconds)))
-    stack.enter_context(patch.object(worker, '_fail', recording_fail(worker._fail, log, worker_id)))
+    stack.enter_context(patch.object(worker, '_fail', recording_fail(worker._fail, log, SCHEDULER)))
     stack.enter_context(patch.object(worker, '_run_schedule', reaper_only_schedule))
 
     return stack
