@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import platform
 import subprocess
@@ -17,13 +18,25 @@ from .database import (
     server_version,
     use_bench_database,
 )
+from .faults import FaultInjector
+from .load import LoadGenerator
 from .metrics import (
+    duplicate_processing,
+    fault_metrics,
     job_metrics,
     lock_wait_summary,
     median_summary,
+    request_summary,
     worker_metrics,
 )
-from .seed import company_weights, seed
+from .seed import (
+    DEFAULT_COMPANIES,
+    FAULT_SCENARIOS,
+    company_weights,
+    fault_target_factor,
+    seed,
+    seed_two_sources,
+)
 
 
 SAI_DIR = Path(__file__).resolve().parents[2]
@@ -183,45 +196,115 @@ def _job_rows(origin):
         {
             'id': row['id'],
             'company': row['company_id'],
+            'connection': row['connection_id'],
+            'kind': row['kind'],
             'status': row['status'],
             'created': seconds(row['created_at']),
             'started': seconds(row['started_at']),
             'completed': seconds(row['completed_at']),
         }
         for row in IngestionJob.objects.order_by('id').values(
-            'id', 'company_id', 'status', 'created_at', 'started_at', 'completed_at'
+            'id', 'company_id', 'connection_id', 'kind', 'status',
+            'created_at', 'started_at', 'completed_at',
         )
     ]
 
 
-def _relative_events(events, origin):
-    base = origin.timestamp()
-    for event in events:
-        event['start'] -= base
-        event['end'] -= base
+TIME_KEYS = ('start', 'end', 'time', 't', 'at', 'resumed_at')
 
-    return events
+
+# 호스트 시각(epoch 초)을 측정 시작부터의 초로 바꾼다.
+def _relative(records, origin):
+    base = origin.timestamp()
+    for record in records:
+        for key in TIME_KEYS:
+            if record.get(key) is not None:
+                record[key] -= base
+
+    return records
+
+
+def job_seconds(stage_seconds):
+    return sum(stage_seconds.values())
+
+
+# 시나리오에 따라 정해지는 값을 채운다. 명령행에서 준 값이 있으면 그대로 쓴다.
+def prepare(options):
+    fault = FAULT_SCENARIOS.get(options.scenario)
+    options.fault = fault
+    options.companies = options.companies or DEFAULT_COMPANIES[options.scenario]
+    options.pause_seconds = options.pause_seconds or 2 * options.stale_seconds
+    options.target_factor = (
+        fault_target_factor(fault, options.stale_seconds, job_seconds(options.stage_seconds))
+        if fault else None
+    )
+
+    idle = max(options.idle_seconds, 0.01)
+    rounds = options.stop_after_idle
+    if options.scenario == 'W2':
+        # 주기 요청 사이에 큐가 잠깐 비어도 Worker 가 끝나면 안 된다.
+        rounds = max(rounds, math.ceil(2 * options.interval / idle))
+    if fault:
+        # 살아남은 Worker 가 STALE 을 넘긴 Job 을 reaper 로 정리할 때까지 쉬면서 기다려야 한다.
+        rounds = max(rounds, math.ceil((options.stale_seconds + 2 * options.schedule_seconds) / idle))
+    options.effective_stop_after_idle = rounds
+
+    return options
 
 
 def run_config(options, companies):
-    return {
+    config = {
         'database': options.database,
         'scenario': options.scenario,
         'workers': options.workers,
         'companies_count': options.companies,
         'documents_per_company': options.documents,
         'stage_seconds': options.stage_seconds,
+        'collect_seconds': options.collect_seconds,
         'jitter': options.jitter,
         'error_rate': options.error_rate,
         'seed': options.seed,
         'idle_seconds': options.idle_seconds,
-        'stop_after_idle': options.stop_after_idle,
+        'stop_after_idle': options.effective_stop_after_idle,
         'gate_timeout_seconds': READY_TIMEOUT_SECONDS * 2,
         'companies': companies,
     }
+    if options.scenario == 'W2':
+        config['load'] = {
+            'burst_per_company': options.burst,
+            'clients': options.clients,
+            'interval_seconds': options.interval,
+            'rounds': options.rounds,
+        }
+    if options.fault:
+        # Worker 는 이 값으로 reaper 를 켜고 STALE_AFTER·SCHEDULE_EVERY 를 줄인다.
+        config['reaper'] = [options.stale_seconds, options.schedule_seconds]
+        config['fault'] = {
+            'kind': options.fault,
+            'target_factor': options.target_factor,
+            'after_seconds': options.fault_after,
+            'pause_seconds': options.pause_seconds if options.fault == 'pause' else None,
+        }
+
+    return config
 
 
-# 측정 1회: 초기화 → 시드 → Worker N개 준비 → 동시에 시작 → 종료 대기 → 지표 계산.
+def _seed(options):
+    if options.scenario == 'W2':
+        return seed_two_sources(options.companies, options.documents)
+
+    weights = company_weights(options.scenario, options.companies, options.target_factor)
+
+    return seed(weights, options.documents)
+
+
+def _write_jsonl(path, records):
+    with open(path, 'w', encoding='utf-8') as file:
+        for record in records:
+            file.write(json.dumps(record, ensure_ascii=False) + '\n')
+
+
+# 측정 1회: 초기화 → 시드 → Worker N개 준비 → 동시에 시작 → (W2 요청 부하, W3 장애) → 종료 대기 → 지표 계산.
 def run_once(options, run_dir):
     from django.utils import timezone
 
@@ -229,25 +312,41 @@ def run_once(options, run_dir):
 
     run_dir.mkdir(parents=True, exist_ok=False)
     reset_data()
-    companies = seed(company_weights(options.scenario, options.companies), options.documents)
+    companies = _seed(options)
     config = run_config(options, companies)
     (run_dir / 'config.json').write_text(
         json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8'
     )
 
     processes = _start_workers(run_dir, options.workers)
-    monitor = None
+    monitor = load = injector = None
     try:
         _wait_ready(run_dir, processes)
         before = database_stats()
         # 대기 시간의 기준점을 모든 Worker 가 준비된 시각으로 맞춘다. 시드와 프로세스 기동 시간은 빼고 잰다.
         # DB now() 가 아니라 Worker 와 같은 호스트 시계를 쓴다. 컨테이너 시계가 어긋나도 구간이 틀어지지 않는다.
+        if options.scenario == 'W2':
+            load = LoadGenerator(
+                companies, options.burst, options.clients, options.interval, options.rounds
+            )
         origin = timezone.now()
         IngestionJob.objects.update(created_at=origin)
         monitor = LockMonitor().start()
         (run_dir / 'gate').write_text(origin.isoformat(), encoding='utf-8')
+        if load is not None:
+            load.start()
+        if options.fault:
+            # 첫 번째 회사(가장 먼저 claim 되는 Job)가 장애 대상이다.
+            injector = FaultInjector(
+                options.fault, run_dir, processes, int(next(iter(companies))),
+                options.fault_after, options.pause_seconds, READY_TIMEOUT_SECONDS,
+            ).start()
         _wait_finished(processes, options.timeout)
     finally:
+        if load is not None and not load.join(options.timeout):
+            load.error = load.error or '요청 부하가 끝나지 않았습니다'
+        if injector is not None:
+            injector.stop()
         if monitor is not None:
             monitor.stop()
         _stop_workers(processes)
@@ -256,7 +355,7 @@ def run_once(options, run_dir):
     after = database_stats()
 
     jobs = _job_rows(origin)
-    events = _relative_events(_read_jsonl(sorted(run_dir.glob('events-w*.jsonl'))), origin)
+    events = _relative(_read_jsonl(sorted(run_dir.glob('events-w*.jsonl'))), origin)
     usages = [
         json.loads(path.read_text(encoding='utf-8'))
         for path in sorted(run_dir.glob('usage-w*.json'))
@@ -264,11 +363,11 @@ def run_once(options, run_dir):
     exit_codes = [process.returncode for process, _ in processes]
     job_summary = job_metrics(jobs)
 
-    return {
-        'valid': job_summary['unfinished'] == 0 and all(code == 0 for code in exit_codes),
+    result = {
         'origin': origin.isoformat(),
         'run_dir': f'runs/{run_dir.name}',
         'jobs': job_summary,
+        'processing': duplicate_processing(events),
         'workers': {**worker_metrics(events, usages, options.workers), 'exit_codes': exit_codes},
         'database': {
             'lock_wait': {**lock_wait_summary(monitor.samples), 'error': monitor.error},
@@ -277,9 +376,40 @@ def run_once(options, run_dir):
             'deadlocks': after['deadlocks'] - before['deadlocks'],
         },
     }
+    problems = []
+    killed = set()
+    if load is not None:
+        records = _relative(load.records, origin)
+        _write_jsonl(run_dir / 'requests.jsonl', records)
+        result['requests'] = {**request_summary(records), 'error': load.error}
+        if load.error:
+            problems.append(f'요청 부하: {load.error}')
+    if injector is not None:
+        fault = _relative([dict(injector.record)], origin)[0] if injector.record else None
+        result['faults'] = {
+            **fault_metrics(jobs, events, fault, options.stale_seconds),
+            'error': injector.error,
+        }
+        if injector.error or (options.fault != 'long' and fault is None):
+            problems.append(f'장애 주입: {injector.error or "실행되지 않음"}')
+        if fault and fault['kind'] == 'kill':
+            killed.add(fault['worker'])
+
+    if job_summary['unfinished']:
+        problems.append(f'끝나지 않은 Job {job_summary["unfinished"]}개')
+    bad_exits = [
+        code for worker, code in enumerate(exit_codes) if worker not in killed and code != 0
+    ]
+    if bad_exits:
+        problems.append(f'Worker 비정상 종료 {bad_exits}')
+    result['valid'] = not problems
+    result['problems'] = problems
+
+    return result
 
 
 def run(options, report=print):
+    prepare(options)
     use_bench_database(options.database)
     if ensure_database():
         report(f'벤치마크 DB 를 만들었습니다: {options.database}')
@@ -296,11 +426,22 @@ def run(options, report=print):
         result = run_once(options, run_dir)
         runs.append(result)
         jobs = result['jobs']
-        report(
-            f'[{repeat}/{options.repeat}] makespan={_fmt(jobs["makespan_seconds"])}s '
+        line = (
+            f'[{repeat}/{options.repeat}] jobs={jobs["total"]} '
+            f'makespan={_fmt(jobs["makespan_seconds"])}s '
             f'throughput={_fmt(jobs["throughput_per_minute"], 1)}/min '
-            f'wait_p95={_fmt(jobs["wait"]["p95"])}s valid={result["valid"]}'
+            f'wait_p95={_fmt(jobs["wait"]["p95"])}s '
+            f'overlap={jobs["same_company_overlap"]["pairs"]} valid={result["valid"]}'
         )
+        if 'faults' in result:
+            faults = result['faults']
+            line += (
+                f' reaped={faults["reaped"]} finished_after_reap={faults["finished_after_reap"]}'
+                f' overwritten={faults["overwritten"]} stuck={_fmt(faults["stuck_seconds"])}s'
+            )
+        if result['problems']:
+            line += f' problems={result["problems"]}'
+        report(line)
 
     valid_runs = [result for result in runs if result['valid']]
     output = {
