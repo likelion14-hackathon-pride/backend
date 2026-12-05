@@ -1,0 +1,23 @@
+# 주기 작업 스케줄러 유닛 (예시, 운영 미반영)
+#
+# 큐 상태와 관계없이 60초마다 멈춘 작업 정리, 완료 Task 정리, Slack 답장 회수, 주기 수집 Job 생성을 한 바퀴 돈다.
+# sai-worker@.service(--no-schedule) 와 함께 하나만 켠다. 실수로 둘을 켜도 한 바퀴는 한 프로세스만 돈다
+# (PostgreSQL advisory lock). 설치 방법은 sai-worker@.service 의 주석을 본다.
+
+[Unit]
+Description=SAi periodic scheduler
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/backend/sai
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/ubuntu/.local/bin/poetry run python manage.py run_scheduler
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

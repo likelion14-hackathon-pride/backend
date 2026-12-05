@@ -1,0 +1,33 @@
+# 수집 작업 Worker 템플릿 유닛 (예시, 운영 미반영)
+#
+# 인스턴스 이름(@ 뒤)이 Worker 이름이 되어 로그 앞에 붙는다. Worker 를 늘리려면 인스턴스만 더 켠다.
+#   sudo cp deploy/systemd/sai-worker@.service deploy/systemd/sai-scheduler.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now sai-scheduler sai-worker@1 sai-worker@2
+#
+# 주의
+# - 이 구성은 기존 sai-worker.service(스케줄 포함 Worker 1개)를 대신한다. 기존 서비스는 끄고 바꾼다.
+# - Worker 는 --no-schedule 이라 주기 작업(멈춘 작업 정리, 답장 회수, 주기 수집)을 하지 않는다.
+#   sai-scheduler.service 를 반드시 함께 켠다.
+# - Job 소유권(lease·fencing)이 들어가기 전에는 Worker 를 2개 이상 켜지 않는다. 지금은 30분 넘게 실행 중인 Job 을
+#   reaper 가 실패로 정리하면 같은 회사 Job 이 겹쳐 돌 수 있다.
+# - User, WorkingDirectory, poetry 경로는 서버에 맞춘다 (.github/workflows/deploy.yml 기준 ~/backend/sai).
+
+[Unit]
+Description=SAi ingestion worker %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/backend/sai
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/ubuntu/.local/bin/poetry run python manage.py run_jobs --no-schedule --worker-id %i
+Restart=always
+RestartSec=5
+# 종료 신호를 받으면 처리 중이던 Job 은 RUNNING 으로 남고, 스케줄러의 reaper 가 정리한다.
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

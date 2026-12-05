@@ -1,8 +1,10 @@
 import logging
+import threading
 import time
+from contextlib import contextmanager
 from datetime import timedelta
 
-from django.db import IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, close_old_connections, connection, transaction
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
@@ -22,6 +24,11 @@ IDLE_SECONDS = 3
 
 # 밀린 작업을 큐에 넣는 주기. 큐 확인만큼 자주 할 일이 아니다.
 SCHEDULE_EVERY = timedelta(seconds=60)
+
+# 스케줄 한 바퀴를 DB 전체에서 한 프로세스만 돌게 하는 advisory lock 키.
+# 키는 DB 하나를 같이 쓰는 모든 연결이 공유한다. 다른 곳에서 advisory lock 을 쓰게 되면 이 값과 겹치지 않게 한다.
+# pg_locks 에서 locktype='advisory', objid=1001 로 보인다.
+SCHEDULE_LOCK_KEY = 1001
 
 # 같은 회사 작업을 두고 다른 워커와 부딪혔을 때 다시 고르는 횟수. 한 번 지면 그 회사는 RUNNING 이 보여서
 # 건너뛰므로, 회사가 다른 워커 수만큼 연달아 부딪히지 않는 한 두 번째에 끝난다.
@@ -188,7 +195,7 @@ def _collect_answers(now):
         return 0
 
 
-# 주기 정리와 큐잉. 새로 넣은 작업 목록을 돌려준다.
+# 주기 정리와 큐잉. 새로 넣은 작업 목록을 돌려준다. 직접 부르지 말고 run_schedule 을 거친다.
 def _run_schedule(now):
     started = time.monotonic()
     reaped = reap_stale_jobs(now)
@@ -214,7 +221,64 @@ def _run_schedule(now):
     return jobs
 
 
-def work_forever(idle_seconds=IDLE_SECONDS, stop_after_idle=None):
+def _unlock_schedule():
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT pg_advisory_unlock(%s)', [SCHEDULE_LOCK_KEY])
+    except DatabaseError:
+        # 연결이 끊겨 풀지 못했다면 세션이 끝나면서 잠금도 이미 풀렸다.
+        logger.warning('스케줄 잠금을 풀지 못했습니다. 연결이 끊긴 경우 잠금도 함께 풀렸습니다')
+
+
+# 세션 advisory lock 이다. 한 바퀴에는 Slack 조회와 판정 LLM 호출이 들어 있어 트랜잭션 하나로 묶을 수 없다
+# (트랜잭션 잠금은 그동안 트랜잭션을 열어 둬야 한다). 기다리지 않고(try) 바로 결과를 받는다.
+# 예외가 나도 finally 에서 풀고, 프로세스가 죽어 연결이 끊기면 PostgreSQL 이 풀어 준다.
+@contextmanager
+def _schedule_lock():
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT pg_try_advisory_lock(%s)', [SCHEDULE_LOCK_KEY])
+        acquired = cursor.fetchone()[0]
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            _unlock_schedule()
+
+
+# 스케줄 한 바퀴. 다른 프로세스(스케줄러를 실수로 둘 띄웠거나, 스케줄을 포함한 run_jobs 와 함께 돈다)가
+# 돌고 있으면 기다리지 않고 이번 주기를 건너뛴다. 겹치면 같은 질문의 답장 회수(Slack 조회와 판정 LLM 호출)가 중복된다.
+# 건너뛰면 None, 돌았으면 새로 넣은 작업 목록을 돌려준다.
+def run_schedule(now):
+    with _schedule_lock() as acquired:
+        if not acquired:
+            logger.info('다른 프로세스가 스케줄링 중이라 이번 주기는 건너뜁니다')
+            return None
+
+        return _run_schedule(now)
+
+
+# 독립 스케줄러(run_scheduler)의 루프. 큐 상태와 관계없이 주기마다 돈다.
+# Worker 루프 안에서는 큐가 빌 때만 돌아서, 큐가 계속 차 있으면 멈춘 작업 정리와 주기 수집이 무기한 밀렸다.
+# 한 바퀴가 실패해도 프로세스를 끝내지 않는다. 스케줄러가 멈추면 정리와 주기 수집이 모두 멈춘다.
+def schedule_forever(every=None, stop=None):
+    stop = stop or threading.Event()
+    # 기본값을 여기서 읽는다. 인자 기본값으로 두면 정의 시점 값에 묶여 설정을 바꿔도 반영되지 않는다.
+    # timedelta(0) 도 거짓이므로 `every or ...` 로 쓰면 안 된다.
+    every = SCHEDULE_EVERY if every is None else every
+    while not stop.is_set():
+        try:
+            run_schedule(timezone.now())
+        except Exception:
+            logger.exception('스케줄링 실패')
+            # 연결이 끊긴 채면 다음 바퀴도 실패한다. 쓸 수 없는 연결은 닫아 다음 쿼리에서 새로 연다.
+            close_old_connections()
+        # 다음 주기는 일을 마친 시각부터 센다. 시작 시각으로 재면 한 바퀴가 주기를 넘길 때 쉬지 않고 돈다.
+        stop.wait(every.total_seconds())
+
+
+# schedule=False 면 Job 처리만 한다. Worker 를 여러 개 띄울 때는 모두 schedule=False 로 두고 스케줄은
+# run_scheduler 하나가 맡는다. 기본값(스케줄 포함)은 Worker 하나로 운영하던 배포를 그대로 두기 위해서다.
+def work_forever(idle_seconds=IDLE_SECONDS, stop_after_idle=None, schedule=True):
     idle_rounds = 0
     next_schedule = timezone.now()
     while True:
@@ -223,8 +287,8 @@ def work_forever(idle_seconds=IDLE_SECONDS, stop_after_idle=None):
             continue
 
         # 큐가 빈 김에 처리한다. 바쁠 때 끼어들지 않는다.
-        if timezone.now() >= next_schedule:
-            jobs = _run_schedule(timezone.now())
+        if schedule and timezone.now() >= next_schedule:
+            jobs = run_schedule(timezone.now())
             # 다음 주기는 일을 마친 시각부터 센다. 시작 시각으로 재면 스케줄링이 걸린
             # 시간만큼 대기가 줄고, 한 바퀴가 주기를 넘기는 순간 sleep 에 닿지 못한다.
             next_schedule = timezone.now() + SCHEDULE_EVERY

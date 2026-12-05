@@ -37,6 +37,7 @@ from .seed import (
     seed,
     seed_two_sources,
 )
+from .worker_proc import SCHEDULER_READY, SCHEDULER_STOP
 
 
 SAI_DIR = Path(__file__).resolve().parents[2]
@@ -46,6 +47,8 @@ READY_TIMEOUT_SECONDS = 120
 LOCK_SAMPLE_SECONDS = 0.2
 # Worker 가 끝난 뒤 pg_stat_database 통계가 반영될 때까지 잠깐 기다린다.
 STATS_SETTLE_SECONDS = 1.0
+# 스케줄러는 stop 파일을 보면 진행 중인 한 바퀴만 마치고 끝난다.
+SCHEDULER_STOP_TIMEOUT_SECONDS = 30
 
 
 class RunError(RuntimeError):
@@ -113,49 +116,73 @@ class LockMonitor:
         self._thread.join()
 
 
-def _start_workers(run_dir, workers):
+def _spawn(run_dir, log_name, args):
     env = {**os.environ, 'PYTHONIOENCODING': 'utf-8'}
-    processes = []
-    for worker_id in range(workers):
-        log = open(run_dir / f'worker-{worker_id}.log', 'w', encoding='utf-8')
-        process = subprocess.Popen(
-            [
-                sys.executable, '-m', 'benchmarks.worker_scaling', 'worker',
-                '--run-dir', str(run_dir), '--worker-id', str(worker_id),
-            ],
-            cwd=SAI_DIR,
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
-        processes.append((process, log))
+    log = open(run_dir / log_name, 'w', encoding='utf-8')
+    process = subprocess.Popen(
+        [sys.executable, '-m', 'benchmarks.worker_scaling', *args, '--run-dir', str(run_dir)],
+        cwd=SAI_DIR,
+        env=env,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+    )
 
-    return processes
+    return process, log
 
 
-def _log_tail(run_dir, worker_id, lines=20):
-    path = run_dir / f'worker-{worker_id}.log'
+def _start_workers(run_dir, workers):
+    return [
+        _spawn(run_dir, f'worker-{worker_id}.log', ['worker', '--worker-id', str(worker_id)])
+        for worker_id in range(workers)
+    ]
+
+
+# 배포의 다중 Worker 구성처럼 주기 작업은 Worker 가 아니라 스케줄러 프로세스 하나가 돈다.
+# 주기 작업이 필요한 W3(reaper)에서만 띄운다. W1·W2 는 예전에도 주기 작업을 껐다.
+def _start_scheduler(run_dir):
+    return _spawn(run_dir, 'scheduler.log', ['scheduler'])
+
+
+# 모든 Worker 가 끝난 뒤 멈춘다. 끝나지 않으면 강제로 끝내고 None 을 돌려준다.
+def _stop_scheduler(run_dir, scheduler):
+    process, _ = scheduler
+    (run_dir / SCHEDULER_STOP).write_text('', encoding='utf-8')
+    try:
+        return process.wait(timeout=SCHEDULER_STOP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        return None
+
+
+def _log_tail(run_dir, log_name, lines=20):
+    path = run_dir / log_name
     if not path.exists():
         return ''
 
     return '\n'.join(path.read_text(encoding='utf-8', errors='replace').splitlines()[-lines:])
 
 
-def _wait_ready(run_dir, processes):
+def _wait_ready(run_dir, processes, scheduler=None):
     deadline = time.monotonic() + READY_TIMEOUT_SECONDS
-    pending = set(range(len(processes)))
+    # (이름, 프로세스, 준비 파일, 로그 파일)
+    pending = {
+        (f'Worker {worker_id}', process, f'ready-w{worker_id}', f'worker-{worker_id}.log')
+        for worker_id, (process, _) in enumerate(processes)
+    }
+    if scheduler is not None:
+        pending.add(('스케줄러', scheduler[0], SCHEDULER_READY, 'scheduler.log'))
     while pending:
-        for worker_id in list(pending):
-            process, _ = processes[worker_id]
-            if (run_dir / f'ready-w{worker_id}').exists():
-                pending.discard(worker_id)
+        for name, process, ready, log_name in list(pending):
+            if (run_dir / ready).exists():
+                pending.discard((name, process, ready, log_name))
             elif process.poll() is not None:
                 raise RunError(
-                    f'Worker {worker_id} 가 준비 전에 종료됐습니다 (exit={process.returncode})\n'
-                    + _log_tail(run_dir, worker_id)
+                    f'{name} 가 준비 전에 종료됐습니다 (exit={process.returncode})\n'
+                    + _log_tail(run_dir, log_name)
                 )
         if time.monotonic() > deadline:
-            raise RunError(f'Worker 준비 시간 초과: {sorted(pending)}')
+            raise RunError(f'준비 시간 초과: {sorted(name for name, *_ in pending)}')
         time.sleep(0.05)
 
 
@@ -319,9 +346,11 @@ def run_once(options, run_dir):
     )
 
     processes = _start_workers(run_dir, options.workers)
+    scheduler = _start_scheduler(run_dir) if 'reaper' in config else None
+    scheduler_exit = None
     monitor = load = injector = None
     try:
-        _wait_ready(run_dir, processes)
+        _wait_ready(run_dir, processes, scheduler)
         before = database_stats()
         # 대기 시간의 기준점을 모든 Worker 가 준비된 시각으로 맞춘다. 시드와 프로세스 기동 시간은 빼고 잰다.
         # DB now() 가 아니라 Worker 와 같은 호스트 시계를 쓴다. 컨테이너 시계가 어긋나도 구간이 틀어지지 않는다.
@@ -342,6 +371,8 @@ def run_once(options, run_dir):
                 options.fault_after, options.pause_seconds, READY_TIMEOUT_SECONDS,
             ).start()
         _wait_finished(processes, options.timeout)
+        if scheduler is not None:
+            scheduler_exit = _stop_scheduler(run_dir, scheduler)
     finally:
         if load is not None and not load.join(options.timeout):
             load.error = load.error or '요청 부하가 끝나지 않았습니다'
@@ -349,13 +380,14 @@ def run_once(options, run_dir):
             injector.stop()
         if monitor is not None:
             monitor.stop()
-        _stop_workers(processes)
+        _stop_workers(processes + ([scheduler] if scheduler is not None else []))
 
     time.sleep(STATS_SETTLE_SECONDS)
     after = database_stats()
 
     jobs = _job_rows(origin)
-    events = _relative(_read_jsonl(sorted(run_dir.glob('events-w*.jsonl'))), origin)
+    # Worker 기록(events-w*)과 스케줄러의 reaper 기록(events-scheduler)
+    events = _relative(_read_jsonl(sorted(run_dir.glob('events-*.jsonl'))), origin)
     usages = [
         json.loads(path.read_text(encoding='utf-8'))
         for path in sorted(run_dir.glob('usage-w*.json'))
@@ -404,6 +436,10 @@ def run_once(options, run_dir):
     ]
     if bad_exits:
         problems.append(f'Worker 비정상 종료 {bad_exits}')
+    if scheduler is not None:
+        result['scheduler'] = {'exit_code': scheduler_exit}
+        if scheduler_exit != 0:
+            problems.append(f'스케줄러 비정상 종료 (exit={scheduler_exit})')
     result['valid'] = not problems
     result['problems'] = problems
 
