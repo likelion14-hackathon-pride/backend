@@ -60,6 +60,17 @@ class EnqueueJobTests(TestCase):
         self.assertEqual(first.item_ids, sorted([self.dev.id, self.ops.id]))
         self.assertEqual(self.waiting().count(), 1)
 
+    # 대기 Job 이 있으면 INSERT 를 시도하지 않는다. 실패한 INSERT 는 롤백과 dead tuple, id 건너뜀을 남긴다.
+    def test_merges_without_trying_an_insert(self):
+        enqueue_job(self.company, self.slack, Kind.COLLECT, [self.ops.id])
+
+        with patch.object(
+            IngestionJob.objects, 'create', wraps=IngestionJob.objects.create
+        ) as create:
+            enqueue_job(self.company, self.slack, Kind.COLLECT, [self.dev.id])
+
+        create.assert_not_called()
+
     # 수집(COLLECT)과 처리(PROCESS)는 하는 일이 달라서 합치지 않는다. 연결이 다르면 다른 작업이다.
     def test_kinds_and_connections_wait_separately(self):
         jobs = {
