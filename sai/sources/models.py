@@ -209,6 +209,13 @@ class IngestionJob(models.Model):
     # 워커가 잡은 시각. 이게 없으면 죽은 워커가 남긴 RUNNING 을 구분할 수 없다.
     started_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
+    # 작업 소유권(sources.lease). 워커가 잡을 때 발급하고, 상태를 쓰는 모든 곳이 이 값을 조건으로 건다.
+    # 소유권을 잃은 워커(스케줄러가 죽은 것으로 보고 정리한 뒤 다시 깨어난 워커)의 쓰기는 0행이 된다.
+    lease_token = models.UUIDField(null=True, blank=True)
+    # DB 시계 기준 만료 시각. 실행하는 동안 heartbeat 가 연장하고, 지나면 스케줄러가 정리한다.
+    lease_expires_at = models.DateTimeField(null=True, blank=True)
+    # 잡은 워커(호스트:pid). 장애 분석용이다.
+    claimed_by = models.CharField(max_length=100, null=True, blank=True)
 
     class Meta:
         db_table = 'sources_ingestionjob'

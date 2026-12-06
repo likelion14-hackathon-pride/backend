@@ -255,6 +255,17 @@ GITHUB_WEBHOOK_SECRET = get_secret('GITHUB_WEBHOOK_SECRET', '')
 # 로컬에서만 켠다. 켜면 응답이 수십 초 걸린다.
 INGESTION_RUN_INLINE = get_bool('INGESTION_RUN_INLINE', False)
 
+# 수집 작업 소유권(lease). 워커가 작업을 잡으면 LEASE 동안 그 작업의 주인이고, 실행하는 동안
+# HEARTBEAT 마다 연장한다. 연장이 끊긴 채 LEASE 가 지나면 스케줄러가 워커가 죽은 것으로 보고 정리한다.
+# HEARTBEAT 는 LEASE 보다 충분히 짧아야 한다. 기본값은 연장을 세 번 놓쳐도 유지된다.
+JOB_LEASE_SECONDS = float(get_secret('JOB_LEASE_SECONDS', 120))
+JOB_HEARTBEAT_SECONDS = float(get_secret('JOB_HEARTBEAT_SECONDS', 30))
+# heartbeat 는 프로세스가 살아 있다는 것만 알려 주고 일이 진행 중인지는 모른다. 이 시간을 넘기면
+# 연장을 멈춰 lease 가 만료되게 한다. 어딘가에 매달린 작업이 회사의 다음 작업을 영원히 막지 않게 한다.
+JOB_MAX_RUNTIME_SECONDS = float(get_secret('JOB_MAX_RUNTIME_SECONDS', 7200))
+if JOB_HEARTBEAT_SECONDS >= JOB_LEASE_SECONDS:
+    raise ImproperlyConfigured('JOB_HEARTBEAT_SECONDS 는 JOB_LEASE_SECONDS 보다 짧아야 합니다')
+
 OPENAI_API_KEY = get_secret('OPENAI_API_KEY', '')
 # 분류는 라벨 하나만 고르면 되므로 저가 모델로 충분하다.
 OPENAI_CLASSIFIER_MODEL = get_secret('OPENAI_CLASSIFIER_MODEL', 'gpt-4o-mini')

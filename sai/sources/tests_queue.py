@@ -166,10 +166,16 @@ class QueueConstraintMigrationTests(TransactionTestCase):
     BEFORE = [('sources', '0013_chunk_trigram_indexes')]
     AFTER = [('sources', '0014_ingestionjob_queue_constraints')]
 
+    # 옮긴 시점의 작업 모델을 돌려준다. 지금 모델은 뒤 마이그레이션에서 생긴 컬럼(lease 등)까지 읽고 쓰므로
+    # 옛 스키마에 쓸 수 없다.
     def migrate(self, targets):
         executor = MigrationExecutor(connection)
         executor.loader.build_graph()
         executor.migrate(targets)
+
+        return MigrationExecutor(connection).loader.project_state(targets).apps.get_model(
+            'sources', 'IngestionJob'
+        )
 
     def tearDown(self):
         # 테스트가 중간에 실패해도 다음 테스트는 최신 스키마를 쓴다.
@@ -178,8 +184,8 @@ class QueueConstraintMigrationTests(TransactionTestCase):
         super().tearDown()
 
     def test_existing_duplicates_are_cleaned_up_before_the_indexes(self):
-        self.migrate(self.BEFORE)
-        # 0013 의 작업 테이블은 지금과 컬럼이 같고 제약만 없다. 지금 모델로 중복을 만든다.
+        # 0013 시점의 작업 모델로 중복을 만든다. 회사·연결·채널 테이블은 그 뒤로 바뀌지 않아 지금 모델을 쓴다.
+        Job = self.migrate(self.BEFORE)
         company = Company.objects.create(name='에코랩', code='MIGR0001')
         slack = Connection.objects.create(
             company=company, kind=Connection.Kind.SLACK, bot_token='xoxb-test'
@@ -193,8 +199,9 @@ class QueueConstraintMigrationTests(TransactionTestCase):
         now = timezone.now()
 
         def job(item_ids, **extra):
-            return IngestionJob.objects.create(
-                company=company, connection=slack, item_ids=item_ids, **extra
+            # 옛 모델의 외래 키에는 지금 모델 인스턴스를 넣을 수 없어 id 로 넘긴다.
+            return Job.objects.create(
+                company_id=company.id, connection_id=slack.id, item_ids=item_ids, **extra
             )
 
         oldest = job([first.id])
