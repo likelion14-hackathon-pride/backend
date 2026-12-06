@@ -1,6 +1,8 @@
+import os
 from datetime import timedelta
 from unittest.mock import patch
 
+from django.db.models.functions import Now
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -54,6 +56,38 @@ class WorkerTests(TestCase):
         self.job()
 
         self.assertIsNotNone(claim_job().started_at)
+
+    # 잡은 Worker 가 이 작업의 주인이 된다. 만료 시각은 DB 시계로 LEASE 뒤다.
+    @override_settings(JOB_LEASE_SECONDS=120)
+    def test_claim_grants_a_lease(self):
+        job = self.job()
+
+        claimed = claim_job()
+
+        job.refresh_from_db()
+        self.assertIsNotNone(job.lease_token)
+        self.assertEqual(claimed.lease_token, job.lease_token)
+        self.assertEqual(claimed.lease_expires_at, job.lease_expires_at)
+        # 앱 서버 시계가 아니라 DB 시계와 비교한다.
+        self.assertTrue(IngestionJob.objects.filter(
+            id=job.id,
+            lease_expires_at__gt=Now() + timedelta(seconds=100),
+            lease_expires_at__lte=Now() + timedelta(seconds=120),
+        ).exists())
+        self.assertTrue(job.claimed_by.endswith(f':{os.getpid()}'), job.claimed_by)
+
+    # 다시 잡을 때마다 새 token 이다. 앞 주인이 남긴 쓰기는 새 주인의 Job 에 닿지 않는다.
+    def test_each_claim_gets_its_own_token(self):
+        first = self.job()
+        claim_job()
+        first.status = IngestionJob.Status.SUCCEEDED
+        first.save(update_fields=['status'])
+        self.job()
+
+        second = claim_job()
+
+        first.refresh_from_db()
+        self.assertNotEqual(second.lease_token, first.lease_token)
 
     # --- 작업 종류 ---
 

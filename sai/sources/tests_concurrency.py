@@ -6,18 +6,17 @@ Worker 가 여러 개일 때 지켜야 할 불변식을 실제 PostgreSQL 에서
   동작한다. 그래서 TransactionTestCase 를 쓰고, 스레드마다 Django 가 따로 여는 DB 연결로 경쟁시킨다.
 - 경쟁 구간은 Barrier 로 맞춘다. 모든 스레드가 "확인"을 마친 뒤에야 "실행"으로 넘어가게 해서
   매번 같은 결과가 나오게 한다.
-- 지금 코드에서 깨지는 불변식에는 known_violation 을 붙였다. 고치는 단계에서 이 표시를 지운다.
+- 처음에는 그때 코드에서 깨지던 불변식에 expectedFailure 를 붙였고, 고친 단계에서 하나씩 지웠다.
 """
-import os
 import threading
 import time
 from contextlib import contextmanager
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest import expectedFailure
 from unittest.mock import patch
 
-from django.db import IntegrityError, connection
+from django.db import IntegrityError, connection, transaction
+from django.db.models.functions import Now
 from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -31,6 +30,8 @@ from handbook.models import CompanyScope, HandbookEntry
 from handbook.services import seed_default_scopes
 
 from .github_webhook import handle_github_event
+from .ingestion import _mark_processed
+from .lease import LeaseKeeper, renew
 from .models import Connection, Identity, IngestionJob, Item, RawDocument
 from .queue import enqueue_job
 from .scheduling import enqueue_due_jobs
@@ -54,14 +55,6 @@ HOLD_SECONDS = 3
 VECTOR = [0.1] * 1536
 
 Status = IngestionJob.Status
-
-
-# 실제 실패 메시지를 보려면 SAI_SHOW_VIOLATIONS=1 로 실행한다.
-def known_violation(test):
-    if os.environ.get('SAI_SHOW_VIOLATIONS'):
-        return test
-
-    return expectedFailure(test)
 
 
 class Rendezvous:
@@ -169,28 +162,35 @@ def hold_before_insert(model, parties):
 
 
 @contextmanager
-def blocking_pipeline():
-    """분류 단계에서 멈추는 처리 단계. entered 가 켜지면 Job 이 실행 중이고, release 로 풀어 준다."""
+def blocking_pipeline(stage='classify'):
+    """처리 단계를 가짜로 바꾸고 stage 단계에서 멈춘다. entered 가 켜지면 Job 이 그 단계를 실행 중이고,
+    release 로 풀어 준다. calls 에 실행한 단계 이름이 차례로 쌓인다. stage=None 이면 멈추지 않는다."""
     entered = threading.Event()
     release = threading.Event()
+    calls = []
 
-    def classify(company_id):
-        entered.set()
-        release.wait(START_TIMEOUT)
-        return 0, []
+    def step(name, result):
+        def run(*args, **kwargs):
+            calls.append(name)
+            if name == stage:
+                entered.set()
+                release.wait(START_TIMEOUT)
+            return result
+
+        return run
 
     with (
         patch('sources.ingestion.has_pending_work', return_value=True),
-        patch('sources.ingestion.classify_documents', side_effect=classify),
-        patch('sources.ingestion.sync_chunks', return_value=(0, [])),
+        patch('sources.ingestion.classify_documents', side_effect=step('classify', (0, []))),
+        patch('sources.ingestion.sync_chunks', side_effect=step('chunks', (0, []))),
         patch(
             'sources.ingestion.finalize_entries',
-            return_value={'translated': 0, 'embedded': 0, 'errors': []},
+            side_effect=step('finalize', {'translated': 0, 'embedded': 0, 'errors': []}),
         ),
-        patch('sources.ingestion.draft_entries', return_value=([], [])),
-        patch('sources.ingestion.generate_cards', return_value=([], [])),
+        patch('sources.ingestion.draft_entries', side_effect=step('draft', ([], []))),
+        patch('sources.ingestion.generate_cards', side_effect=step('cards', ([], []))),
     ):
-        yield entered, release
+        yield SimpleNamespace(entered=entered, release=release, calls=calls)
 
 
 @contextmanager
@@ -233,9 +233,9 @@ def pause_save(when):
         yield paused, resume
 
 
-# claim_job 이 고른 Job 을 RUNNING 으로 바꾸는 저장
+# claim_job 이 고른 Job 을 RUNNING 으로 바꾸고 lease 를 주는 저장
 def claiming(instance, update_fields):
-    return instance.status == Status.RUNNING and update_fields == ['status', 'started_at']
+    return instance.status == Status.RUNNING and 'lease_token' in (update_fields or [])
 
 
 # enqueue_job 이 대기 Job 에 item 을 합치는 저장
@@ -505,56 +505,210 @@ class MergeClaimRaceTests(QueueFixtureMixin, TransactionTestCase):
         self.assertEqual(claimed.item_ids, sorted([self.channel.id, self.new_channel.id]))
 
 
+# 소유권 테스트에서 쓰는 설정.
+# heartbeat 가 도는 Worker: LEASE 1초 동안 다섯 번 연장한다.
+LIVE_LEASE = {'JOB_LEASE_SECONDS': 1, 'JOB_HEARTBEAT_SECONDS': 0.2}
+# heartbeat 가 멈춘 Worker(일시 정지, DB 와 끊김): 테스트가 끝날 때까지 연장하지 않아 LEASE 0.5초 뒤 만료된다.
+STOPPED_HEARTBEAT = {'JOB_LEASE_SECONDS': 0.5, 'JOB_HEARTBEAT_SECONDS': 60}
+
+WORKER_DIED = [{'scope': 'worker', 'code': 'worker_died'}]
+
+
+def expire_lease(job):
+    """DB 시계로 이미 지난 만료 시각을 넣는다. heartbeat 가 끊긴 채 LEASE 가 지난 상태다."""
+    IngestionJob.objects.filter(id=job.id).update(lease_expires_at=Now() - timedelta(seconds=1))
+
+
+def wait_until_lease_expires(job, timeout=START_TIMEOUT):
+    """lease 가 DB 시계로 만료될 때까지 기다린다. 다른 연결이 행을 잠가도 읽기는 기다리지 않는다."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if IngestionJob.objects.filter(id=job.id, lease_expires_at__lt=Now()).exists():
+            return True
+        time.sleep(0.05)
+
+    return False
+
+
+def wait_for(predicate, timeout=START_TIMEOUT):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+
+    return False
+
+
+@contextmanager
+def held_transaction(target):
+    """다른 연결에서 target 을 트랜잭션 안에서 실행하고 커밋하지 않은 채 멈춘다. 행 잠금을 쥔 상태다.
+    빠져나오면 커밋하고, 돌려준 Background 의 result 에 target 의 결과가 담긴다."""
+    held = threading.Event()
+    release = threading.Event()
+
+    def run():
+        with transaction.atomic():
+            result = target()
+            held.set()
+            release.wait(START_TIMEOUT)
+        return result
+
+    other = Background(run)
+    if not held.wait(START_TIMEOUT):
+        other.join()
+        raise RuntimeError(f'트랜잭션을 시작하지 못했습니다: {other.error!r}')
+    try:
+        yield other
+    finally:
+        release.set()
+        other.join()
+
+
 # I4: 소유권을 잃은 Worker 는 Job 상태와 마무리 커밋을 쓰지 못한다.
 # I5: 살아 있는 Worker 의 Job 은 시간만으로 실패 처리되지 않는다.
+# I6: 죽은 Worker 의 Job 은 정해진 시간 안에 정리되고 그 회사의 작업이 다시 흐른다.
 @tag('concurrency')
-class StaleJobTests(QueueFixtureMixin, TransactionTestCase):
+class JobOwnershipTests(QueueFixtureMixin, TransactionTestCase):
     def run_in_other_worker(self):
         return Background(lambda: run_job(claim_job()))
 
-    # 다른 Worker 의 스케줄러가 STALE_AFTER 뒤에 reaper 를 돌린 상황. 시계를 앞으로 돌려서 흉내 낸다.
-    def reap_after_stale(self):
-        return reap_stale_jobs(timezone.now() + STALE_AFTER + timedelta(seconds=1))
+    def changed_document(self):
+        return RawDocument.objects.create(
+            company=self.company, item=self.channel, external_ref='1.1',
+            raw_text='배포 전에 공지 채널에 남겨 주세요', content_hash='1'.ljust(64, '0'),
+            occurred_at=timezone.now(), sync_state=RawDocument.SyncState.CHANGED,
+        )
 
-    # T6. 채널이 많으면 수집만 30분을 넘길 수 있다. Worker 는 살아서 일하고 있다.
-    @known_violation
+    # T6. 채널이 많으면 수집만 30분을 넘길 수 있다. 예전 reaper 는 시작 후 30분(STALE_AFTER)이 지나면
+    # 살아 있는 Worker 의 Job 도 실패로 바꿨다. 이제 lease 가 있는 Job 은 시작 시각을 보지 않는다.
     def test_live_worker_job_is_not_failed_by_elapsed_time(self):
         job = self.job(self.channel, kind=IngestionJob.Kind.PROCESS)
 
-        with blocking_pipeline() as (entered, release):
+        with blocking_pipeline() as pipeline:
             worker = self.run_in_other_worker()
             try:
-                self.assertTrue(entered.wait(START_TIMEOUT))
-                self.reap_after_stale()
+                self.assertTrue(pipeline.entered.wait(START_TIMEOUT))
+                # 다른 스케줄러가 STALE_AFTER 뒤에 reaper 를 돌린 상황. 시계를 앞으로 돌려서 흉내 낸다.
+                self.assertEqual(
+                    reap_stale_jobs(timezone.now() + STALE_AFTER + timedelta(seconds=1)), 0
+                )
                 job.refresh_from_db()
                 self.assertEqual(
                     job.status, Status.RUNNING,
                     f'Worker 가 실행 중인데 {job.status} {job.errors} 로 바뀜',
                 )
             finally:
-                release.set()
+                pipeline.release.set()
                 worker.join()
 
         self.assertIsNone(worker.error)
 
-    # P4. reaper 가 실패로 정리한 뒤 원래 Worker 가 끝나면, 조건 없는 save() 가 FAILED 를 덮어쓰고
-    # 회사 전체의 CHANGED 원문을 처리 완료로 바꾼다.
-    @known_violation
-    def test_reaped_job_is_not_overwritten_by_its_old_worker(self):
+    # T6. heartbeat 가 lease 를 계속 미뤄서, LEASE 의 3배 동안 reaper 를 계속 돌려도 정리되지 않는다.
+    @override_settings(**LIVE_LEASE)
+    def test_heartbeat_keeps_a_long_job_alive(self):
         job = self.job(self.channel, kind=IngestionJob.Kind.PROCESS)
-        changed = RawDocument.objects.create(
-            company=self.company, item=self.channel, external_ref='1.1',
-            raw_text='배포 전에 공지 채널에 남겨 주세요', content_hash='1'.ljust(64, '0'),
-            occurred_at=timezone.now(), sync_state=RawDocument.SyncState.CHANGED,
-        )
 
-        with blocking_pipeline() as (entered, release):
+        with blocking_pipeline() as pipeline:
             worker = self.run_in_other_worker()
             try:
-                self.assertTrue(entered.wait(START_TIMEOUT))
-                self.assertEqual(self.reap_after_stale(), 1)
+                self.assertTrue(pipeline.entered.wait(START_TIMEOUT))
+                job.refresh_from_db()
+                first_expiry = job.lease_expires_at
+                reaped = 0
+                deadline = time.monotonic() + 3 * LIVE_LEASE['JOB_LEASE_SECONDS']
+                while time.monotonic() < deadline:
+                    reaped += reap_stale_jobs()
+                    time.sleep(0.1)
+                job.refresh_from_db()
+                self.assertEqual((reaped, job.status), (0, Status.RUNNING))
+                self.assertGreater(job.lease_expires_at, first_expiry)
             finally:
-                release.set()
+                pipeline.release.set()
+                worker.join()
+
+        self.assertIsNone(worker.error)
+        job.refresh_from_db()
+        self.assertEqual(job.status, Status.SUCCEEDED)
+
+    # T7. Worker 가 죽어 heartbeat 가 끊겼다. lease 가 만료되기 전에는 그대로 두고, 만료되면 정리해서
+    # 회사 배타를 푼다. 같은 회사의 다음 Job 이 실행된다.
+    def test_expired_lease_is_reaped_and_the_company_moves_on(self):
+        dead = self.job(self.channel)
+        self.assertEqual(claim_job(), dead)
+        waiting = self.job(self.repo)
+        self.assertIsNone(claim_job())
+        self.assertEqual(reap_stale_jobs(), 0)
+
+        expire_lease(dead)
+
+        self.assertEqual(reap_stale_jobs(), 1)
+        dead.refresh_from_db()
+        self.assertEqual((dead.status, dead.errors), (Status.FAILED, WORKER_DIED))
+        self.assertEqual(claim_job(), waiting)
+
+    # T10. 일시 정지한 Worker 가 LEASE 를 넘겨 정리되고, 회사의 다음 Job 이 다른 Worker 에서 시작됐다.
+    # 원래 Worker 가 깨어나면 진행률을 쓰려다 0행이 되어 멈춘다. 다음 단계(LLM 호출)도 실행하지 않는다.
+    @override_settings(**STOPPED_HEARTBEAT)
+    def test_worker_that_lost_its_lease_stops_before_the_next_stage(self):
+        job = self.job(self.channel, kind=IngestionJob.Kind.PROCESS)
+        changed = self.changed_document()
+
+        with (
+            blocking_pipeline('classify') as pipeline,
+            self.assertLogs('sources.worker', 'WARNING') as logs,
+        ):
+            worker = self.run_in_other_worker()
+            try:
+                self.assertTrue(pipeline.entered.wait(START_TIMEOUT))
+                self.assertTrue(wait_until_lease_expires(job))
+                self.assertEqual(reap_stale_jobs(), 1)
+                next_job = self.job(self.repo)
+                self.assertEqual(claim_job(), next_job)
+            finally:
+                pipeline.release.set()
+                worker.join()
+
+        self.assertIsNone(worker.error)
+        job.refresh_from_db()
+        changed.refresh_from_db()
+        next_job.refresh_from_db()
+        # 진행률도 reaper 가 쓴 100 그대로다. 깨어난 Worker 의 분류 완료(50) 기록은 0행이었다.
+        self.assertEqual((job.status, job.errors, job.progress), (Status.FAILED, WORKER_DIED, 100))
+        self.assertEqual(changed.sync_state, RawDocument.SyncState.CHANGED)
+        self.assertEqual(pipeline.calls, ['classify'])
+        self.assertEqual(next_job.status, Status.RUNNING)
+        self.assertEqual(sum('소유권을 잃어' in line for line in logs.output), 1)
+
+    # T10. claim 직후 멈춰 runner 를 시작하기 전에 정리됐다. runner 가 시작하면서 RUNNING 을 다시 저장하면
+    # 정리된 Job 을 되살리고 처리 단계를 모두 돈다. 시작할 때도 주인인지만 확인한다.
+    def test_job_reaped_before_the_runner_starts_is_not_revived(self):
+        job = claim_job_of(self.job(self.channel, kind=IngestionJob.Kind.PROCESS))
+        expire_lease(job)
+        self.assertEqual(reap_stale_jobs(), 1)
+
+        with blocking_pipeline(stage=None) as pipeline, self.assertLogs('sources.worker', 'WARNING'):
+            run_job(job)
+
+        job.refresh_from_db()
+        self.assertEqual((job.status, job.errors), (Status.FAILED, WORKER_DIED))
+        self.assertEqual(pipeline.calls, [])
+
+    # T10 (P4). 마지막 단계 도중에 정리됐다. 깨어난 Worker 가 마무리하면서 FAILED 를 SUCCEEDED 로 덮어쓰고
+    # 회사 전체의 CHANGED 원문을 처리 완료로 바꾸던 문제. 마무리 커밋이 주인인지 확인하고 둘 다 쓰지 않는다.
+    @override_settings(**STOPPED_HEARTBEAT)
+    def test_reaped_job_is_not_overwritten_by_its_old_worker(self):
+        job = self.job(self.channel, kind=IngestionJob.Kind.PROCESS)
+        changed = self.changed_document()
+
+        with blocking_pipeline('cards') as pipeline:
+            worker = self.run_in_other_worker()
+            try:
+                self.assertTrue(pipeline.entered.wait(START_TIMEOUT))
+                self.assertTrue(wait_until_lease_expires(job))
+                self.assertEqual(reap_stale_jobs(), 1)
+            finally:
+                pipeline.release.set()
                 worker.join()
 
         self.assertIsNone(worker.error)
@@ -562,8 +716,145 @@ class StaleJobTests(QueueFixtureMixin, TransactionTestCase):
         changed.refresh_from_db()
         self.assertEqual(
             (job.status, job.errors, changed.sync_state),
-            (Status.FAILED, [{'scope': 'worker', 'code': 'worker_died'}], RawDocument.SyncState.CHANGED),
+            (Status.FAILED, WORKER_DIED, RawDocument.SyncState.CHANGED),
         )
+        self.assertEqual(pipeline.calls, ['classify', 'chunks', 'finalize', 'draft', 'cards'])
+
+    # 반대 순서. 마무리 커밋이 Job 행을 먼저 잠갔다. 그 사이 lease 가 만료돼 reaper 가 돌면 행 잠금을 기다렸다가,
+    # 커밋 뒤 상태가 SUCCEEDED 로 바뀐 것을 보고 건너뛴다. 완료 기록과 처리 완료 표시가 모두 남는다.
+    @override_settings(**STOPPED_HEARTBEAT)
+    def test_reaper_waits_for_the_final_commit_and_skips_it(self):
+        job = self.job(self.channel, kind=IngestionJob.Kind.PROCESS)
+        changed = self.changed_document()
+        committing = threading.Event()
+        resume = threading.Event()
+
+        def mark_processed(company_id):
+            committing.set()
+            resume.wait(START_TIMEOUT)
+            _mark_processed(company_id)
+
+        with (
+            blocking_pipeline(stage=None),
+            patch('sources.ingestion._mark_processed', side_effect=mark_processed),
+        ):
+            worker = self.run_in_other_worker()
+            try:
+                self.assertTrue(committing.wait(START_TIMEOUT))
+                self.assertTrue(wait_until_lease_expires(job))
+                reaper = Background(reap_stale_jobs)
+                try:
+                    self.assertTrue(
+                        wait_for_lock_waiter(), 'reaper 가 마무리 커밋의 행 잠금을 기다리지 않음'
+                    )
+                finally:
+                    resume.set()
+                    reaper.join()
+            finally:
+                resume.set()
+                worker.join()
+
+        self.assertIsNone(worker.error)
+        self.assertIsNone(reaper.error)
+        self.assertEqual(reaper.result, 0)
+        job.refresh_from_db()
+        changed.refresh_from_db()
+        self.assertEqual(
+            (job.status, changed.sync_state),
+            (Status.SUCCEEDED, RawDocument.SyncState.CURRENT),
+        )
+
+    # T11. 만료 직전의 lease 를 heartbeat 와 reaper 가 동시에 건드린다. heartbeat 가 먼저 커밋하면
+    # reaper 는 행 잠금을 기다렸다가 조건을 다시 평가해(만료 시각이 미뤄짐) 0행이 된다.
+    def test_renewal_that_commits_first_wins_over_the_reaper(self):
+        job = claim_job_of(self.job(self.channel))
+        expire_lease(job)
+
+        with held_transaction(lambda: renew(job)) as heartbeat:
+            reaper = Background(reap_stale_jobs)
+            self.assertTrue(wait_for_lock_waiter(), 'reaper 가 heartbeat 의 행 잠금을 기다리지 않음')
+        reaper.join()
+
+        self.assertEqual((heartbeat.error, reaper.error), (None, None))
+        self.assertEqual((heartbeat.result, reaper.result), (True, 0))
+        job.refresh_from_db()
+        self.assertEqual(job.status, Status.RUNNING)
+
+    # T11. reaper 가 먼저 커밋하면 heartbeat 는 0행(RUNNING 이 아님)이 되어 소유권을 잃었다고 본다.
+    def test_reaper_that_commits_first_wins_over_the_renewal(self):
+        job = claim_job_of(self.job(self.channel))
+        expire_lease(job)
+
+        with held_transaction(reap_stale_jobs) as reaper:
+            heartbeat = Background(lambda: renew(job))
+            self.assertTrue(wait_for_lock_waiter(), 'heartbeat 가 reaper 의 행 잠금을 기다리지 않음')
+        heartbeat.join()
+
+        self.assertEqual((heartbeat.error, reaper.error), (None, None))
+        self.assertEqual((reaper.result, heartbeat.result), (1, False))
+        job.refresh_from_db()
+        self.assertEqual((job.status, job.errors), (Status.FAILED, WORKER_DIED))
+
+
+def claim_job_of(job):
+    claimed = claim_job()
+    if claimed != job:
+        raise AssertionError(f'Job {job.id} 대신 {claimed} 을 집음')
+
+    return claimed
+
+
+@tag('concurrency')
+class LeaseKeeperTests(QueueFixtureMixin, TransactionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.claimed = claim_job_of(self.job(self.channel))
+
+    # heartbeat 는 프로세스가 살아 있다는 것만 알려 준다. 어딘가에 매달린 Job 이 회사의 다음 Job 을
+    # 영원히 막지 않도록, 최대 실행 시간이 지나면 연장을 멈춰 reaper 가 정리하게 한다.
+    @override_settings(
+        JOB_LEASE_SECONDS=0.5, JOB_HEARTBEAT_SECONDS=0.1, JOB_MAX_RUNTIME_SECONDS=0.3
+    )
+    def test_stops_renewing_after_the_max_runtime(self):
+        with (
+            self.assertLogs('sources.lease', 'WARNING') as logs,
+            LeaseKeeper(self.claimed),
+        ):
+            self.assertTrue(wait_until_lease_expires(self.claimed))
+            self.assertEqual(reap_stale_jobs(), 1)
+
+        self.assertIn('최대 실행 시간', logs.output[0])
+
+    # 다른 쪽(reaper)이 정리한 뒤의 연장은 0행이다. lost 로 알린다.
+    @override_settings(JOB_LEASE_SECONDS=1, JOB_HEARTBEAT_SECONDS=0.1)
+    def test_notices_a_lease_taken_by_the_reaper(self):
+        expire_lease(self.claimed)
+        self.assertEqual(reap_stale_jobs(), 1)
+
+        with LeaseKeeper(self.claimed) as keeper:
+            self.assertTrue(keeper.lost.wait(START_TIMEOUT))
+
+    # 작업마다 스레드가 DB 연결을 하나 연다. 끝날 때 닫지 않으면 작업 수만큼 연결이 쌓인다.
+    @override_settings(JOB_LEASE_SECONDS=1, JOB_HEARTBEAT_SECONDS=0.1)
+    def test_closes_its_connection_when_the_job_ends(self):
+        backends = []
+
+        def renew_and_record(job):
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT pg_backend_pid()')
+                backends.append(cursor.fetchone()[0])
+            return renew(job)
+
+        with patch('sources.lease.renew', side_effect=renew_and_record):
+            with LeaseKeeper(self.claimed):
+                self.assertTrue(wait_for(lambda: backends))
+
+        def closed():
+            with connection.cursor() as cursor:
+                cursor.execute('SELECT count(*) FROM pg_stat_activity WHERE pid = %s', [backends[0]])
+                return cursor.fetchone()[0] == 0
+
+        self.assertTrue(wait_for(closed), f'heartbeat 연결(pid {backends[0]})이 남아 있음')
 
 
 def _try_schedule_lock():
