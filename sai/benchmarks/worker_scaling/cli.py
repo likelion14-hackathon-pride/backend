@@ -55,7 +55,7 @@ def build_parser():
             'W2: 회사마다 수집 API·GitHub 웹훅 요청을 동시에 보낸 뒤 주기적으로 더 보낸다 (생성·실행 정합성). '
             'W3-long: STALE 의 약 3배 걸리는 Job. W3-kill: 실행 중 Worker 강제 종료. '
             'W3-pause: 실행 중 Worker 일시 정지 (장애). W3 는 별도 스케줄러 프로세스에서 reaper 를 켜고 '
-            'STALE·스케줄 주기를 줄인다. Worker 는 run_jobs --no-schedule 을 돈다.'
+            'STALE(lease)·heartbeat·스케줄 주기를 줄인다. Worker 는 run_jobs --no-schedule 을 돈다.'
         ),
     )
     run.add_argument('--scenario', choices=SCENARIOS, default='W1')
@@ -94,7 +94,14 @@ def build_parser():
     w3 = run.add_argument_group('W3 장애')
     w3.add_argument(
         '--stale-seconds', type=_positive, default=10.0,
-        help='reaper 가 RUNNING Job 을 죽은 것으로 보는 시간. 실제 기본값은 30분',
+        help=(
+            'reaper 가 RUNNING Job 을 죽은 것으로 보는 시간. lease 가 없는 Job 은 시작 후 이 시간(STALE_AFTER, '
+            '실제 기본값 30분), lease 가 있는 Job 은 마지막 연장 후 이 시간(JOB_LEASE_SECONDS, 실제 기본값 120초)'
+        ),
+    )
+    w3.add_argument(
+        '--heartbeat-seconds', type=_positive, default=2.0,
+        help='Worker 가 lease 를 연장하는 주기 (JOB_HEARTBEAT_SECONDS). 실제 기본값은 30초',
     )
     w3.add_argument(
         '--schedule-seconds', type=_positive, default=2.0,
@@ -119,7 +126,8 @@ def build_parser():
 
 
 def main(argv=None):
-    options = build_parser().parse_args(argv)
+    parser = build_parser()
+    options = parser.parse_args(argv)
 
     if options.command == 'worker':
         from .worker_proc import run_worker
@@ -141,6 +149,8 @@ def main(argv=None):
 
     from .runner import DEFAULT_OUTPUT_DIR, run
 
+    if options.heartbeat_seconds >= options.stale_seconds:
+        parser.error('--heartbeat-seconds 는 --stale-seconds 보다 짧아야 합니다')
     options.stage_seconds = {
         stage: seconds * options.stage_scale for stage, seconds in DEFAULT_STAGE_SECONDS.items()
     }

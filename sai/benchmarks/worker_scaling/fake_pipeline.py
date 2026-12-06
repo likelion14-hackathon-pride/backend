@@ -1,5 +1,6 @@
 import json
 import random
+import threading
 import time
 from contextlib import ExitStack
 from datetime import timedelta
@@ -49,11 +50,15 @@ def stage_fails(seed, company_key, stage, error_rate):
 class EventLog:
     def __init__(self, path):
         self._file = open(path, 'a', encoding='utf-8')
+        # heartbeat 스레드도 기록한다. 줄이 섞이지 않게 한 번에 한 스레드만 쓴다.
+        self._lock = threading.Lock()
 
     # Worker 가 강제 종료돼도 그때까지의 기록은 남도록 매번 flush 한다. 이벤트는 Job 당 열 줄 남짓이다.
     def write(self, event):
-        self._file.write(json.dumps(event, ensure_ascii=False) + '\n')
-        self._file.flush()
+        line = json.dumps(event, ensure_ascii=False) + '\n'
+        with self._lock:
+            self._file.write(line)
+            self._file.flush()
 
     def close(self):
         self._file.close()
@@ -223,10 +228,10 @@ def recording_run_job(original, pipeline, log, worker_id):
 
 
 # reaper 가 Job 을 실패로 정리한 시각을 남긴다. 원래 Worker 가 나중에 상태를 덮어쓰면 Job 행에는 흔적이 남지 않는다.
-def recording_fail(original, log, worker_id):
-    def fail(job, code):
-        result = original(job, code)
-        if code == 'worker_died':
+def recording_reap(original, log, worker_id):
+    def reap(job, dead):
+        reaped = original(job, dead)
+        if reaped:
             log.write({
                 'type': 'reap',
                 'worker': worker_id,
@@ -235,9 +240,41 @@ def recording_fail(original, log, worker_id):
                 'time': time.time(),
             })
 
-        return result
+        return reaped
 
-    return fail
+    return reap
+
+
+# heartbeat 한 번(lease 연장)의 시각과 결과. 죽은 Worker 의 lease 가 언제 만료됐는지 이 기록으로 계산한다.
+def recording_renew(original, log, worker_id):
+    def renew(job):
+        renewed = original(job)
+        log.write({
+            'type': 'heartbeat',
+            'worker': worker_id,
+            'job': job.id,
+            'time': time.time(),
+            'renewed': renewed,
+        })
+
+        return renewed
+
+    return renew
+
+
+# 소유권을 잃어 멈춘 Job (fencing 으로 막힌 쓰기).
+def recording_lease_lost(original, log, worker_id):
+    def lease_lost(job):
+        original(job)
+        log.write({
+            'type': 'fenced',
+            'worker': worker_id,
+            'job': job.id,
+            'company': job.company_id,
+            'time': time.time(),
+        })
+
+    return lease_lost
 
 
 # 스케줄러 중 reaper 만 남긴다. 나머지(완료 Task 삭제, Slack 답장 회수, 주기 작업 생성)는 외부 API 를 부르거나
@@ -250,9 +287,13 @@ def reaper_only_schedule(now):
     return []
 
 
-# Worker 는 AI 단계, 수집, run_job 기록만 바꾸고 나머지는 실제 코드(run_jobs --no-schedule)를 그대로 돈다.
-# 주기 작업은 Worker 가 아니라 별도 스케줄러 프로세스가 맡는다 (patched_scheduler).
-def patched_worker(pipeline, log, worker_id):
+# Worker 는 AI 단계, 수집, run_job·heartbeat·fencing 기록만 바꾸고 나머지는 실제 코드(run_jobs --no-schedule)를
+# 그대로 돈다. 주기 작업은 Worker 가 아니라 별도 스케줄러 프로세스가 맡는다 (patched_scheduler).
+# lease 는 (LEASE 초, HEARTBEAT 초)다. W3 에서 줄인다. 실제 기본값은 120초, 30초다.
+def patched_worker(pipeline, log, worker_id, lease=None):
+    from django.test import override_settings
+
+    from sources import lease as lease_module
     from sources import worker
 
     stack = ExitStack()
@@ -261,12 +302,24 @@ def patched_worker(pipeline, log, worker_id):
     stack.enter_context(patch.object(
         worker, 'run_job', recording_run_job(worker.run_job, pipeline, log, worker_id)
     ))
+    stack.enter_context(patch.object(
+        worker, '_lease_lost', recording_lease_lost(worker._lease_lost, log, worker_id)
+    ))
+    stack.enter_context(patch.object(
+        lease_module, 'renew', recording_renew(lease_module.renew, log, worker_id)
+    ))
+    if lease is not None:
+        lease_seconds, heartbeat_seconds = lease
+        stack.enter_context(override_settings(
+            JOB_LEASE_SECONDS=lease_seconds, JOB_HEARTBEAT_SECONDS=heartbeat_seconds
+        ))
 
     return stack
 
 
 # W3 의 스케줄러 프로세스. reaper 만 켜고, (STALE 초, 스케줄 주기 초)로 두 시간을 줄인다.
 # 실제 기본값은 STALE_AFTER 30분, SCHEDULE_EVERY 60초다. 정리한 Job 은 'scheduler' 이름으로 기록한다.
+# lease 가 있는 Job 은 STALE 이 아니라 Job 행의 lease 만료 시각으로 정리한다. 그 시간은 Worker 쪽 설정이 정한다.
 def patched_scheduler(log, reaper):
     from sources import worker
 
@@ -274,7 +327,7 @@ def patched_scheduler(log, reaper):
     stack = ExitStack()
     stack.enter_context(patch.object(worker, 'STALE_AFTER', timedelta(seconds=stale_seconds)))
     stack.enter_context(patch.object(worker, 'SCHEDULE_EVERY', timedelta(seconds=schedule_seconds)))
-    stack.enter_context(patch.object(worker, '_fail', recording_fail(worker._fail, log, SCHEDULER)))
+    stack.enter_context(patch.object(worker, '_reap', recording_reap(worker._reap, log, SCHEDULER)))
     stack.enter_context(patch.object(worker, '_run_schedule', reaper_only_schedule))
 
     return stack

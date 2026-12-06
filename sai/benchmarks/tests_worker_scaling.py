@@ -279,6 +279,36 @@ class FaultMetricsTests(unittest.TestCase):
         self.assertEqual(result['stuck_seconds'], 14.0)
         self.assertEqual(result['reap_delay_seconds'], 5.0)
 
+    # lease 가 있는 Job 은 마지막 연장 뒤 LEASE 가 지나야 정리할 수 있다. 정리 뒤의 연장 시도(0행)는 세지 않는다.
+    def test_leased_job_is_reapable_a_lease_after_its_last_renewal(self):
+        jobs = [{**job(1, 0.0, 14.5, status='FAILED', job_id=7), 'leased': True}]
+        events = [
+            {'type': 'heartbeat', 'job': 7, 'time': 2.0, 'renewed': True},
+            {'type': 'heartbeat', 'job': 7, 'time': 4.0, 'renewed': True},
+            {'type': 'reap', 'job': 7, 'time': 14.5},
+            {'type': 'heartbeat', 'job': 7, 'time': 16.0, 'renewed': False},
+            {'type': 'fenced', 'job': 7, 'time': 16.1},
+            {'type': 'job', 'job': 7, 'start': 0.0, 'end': 16.1},
+        ]
+
+        result = fault_metrics(jobs, events, None, stale_seconds=10.0)
+
+        self.assertEqual(result['reap_delay_seconds'], 0.5)
+        self.assertEqual(
+            (result['finished_after_reap'], result['overwritten'], result['fenced'], result['heartbeats']),
+            (1, 0, 1, 2),
+        )
+
+    # 첫 연장 전에 죽었으면 claim 시각부터 LEASE 를 잰다.
+    def test_leased_job_killed_before_its_first_renewal(self):
+        jobs = [{**job(1, 1.0, 12.0, status='FAILED', job_id=7), 'leased': True}]
+        events = [{'type': 'reap', 'job': 7, 'time': 12.0}]
+        fault = {'kind': 'kill', 'worker': 0, 'job': 7, 'at': 2.0}
+
+        result = fault_metrics(jobs, events, fault, stale_seconds=10.0)
+
+        self.assertEqual((result['reap_delay_seconds'], result['stuck_seconds']), (1.0, 10.0))
+
     def test_nothing_reaped(self):
         result = fault_metrics([job(1, 0.0, 1.0, job_id=1)], [], None, stale_seconds=10.0)
 
@@ -444,13 +474,13 @@ class SummaryTests(unittest.TestCase):
             }
 
         table = markdown_table([
-            result('W3-kill', {'faults.reaped': 1, 'faults.stuck_seconds': 14.0}),
+            result('W3-kill', {'faults.reaped': 1, 'faults.fenced': 0, 'faults.stuck_seconds': 14.0}),
             result('W2', {'requests.total': 800, 'jobs.total': 640, 'jobs.queued_duplicates.max_queued': 48}),
         ])
         consistency, fault = table.split('\n\n')
 
         self.assertIn('| W2 | 2 | 1/1 | 800 | 640 | 48 |', consistency)
-        self.assertIn('| W3-kill | 2 | 1/1 | 1 | - | - | 14.00 |', fault)
+        self.assertIn('| W3-kill | 2 | 1/1 | 1 | - | - | 0 | 14.00 |', fault)
 
 
 class FakePipelineRandomnessTests(unittest.TestCase):
@@ -611,6 +641,37 @@ class HarnessWiringTests(TestCase):
         self.assertEqual(
             [event['worker'] for event in log.events if event['type'] == 'job'], [0, 0]
         )
+
+    # W3 Worker 는 줄인 lease 로 돌고, 연장과 소유권을 잃어 멈춘 일(fencing)을 기록한다.
+    def test_w3_worker_shortens_the_lease_and_records_renewals_and_fencing(self):
+        from django.conf import settings
+        from django.db.models.functions import Now
+
+        from sources import lease, worker
+        from sources.models import IngestionJob
+
+        companies = seed(company_weights('W1', 1), documents_per_company=1)
+        log = MemoryLog()
+        pipeline = FakePipeline(self.config(companies), 0, log)
+
+        with patched_worker(pipeline, log, 0, lease=(1.0, 0.5)):
+            self.assertEqual(
+                (settings.JOB_LEASE_SECONDS, settings.JOB_HEARTBEAT_SECONDS), (1.0, 0.5)
+            )
+            claimed = worker.claim_job()
+            self.assertTrue(lease.renew(claimed))
+            IngestionJob.objects.filter(id=claimed.id).update(
+                lease_expires_at=Now() - timedelta(seconds=1)
+            )
+            self.assertEqual(worker.reap_stale_jobs(), 1)
+            worker.run_job(claimed)
+
+        self.assertEqual(
+            [(event['type'], event.get('renewed')) for event in log.events],
+            [('heartbeat', True), ('job_start', None), ('fenced', None), ('job', None)],
+        )
+        claimed.refresh_from_db()
+        self.assertEqual(claimed.status, IngestionJob.Status.FAILED)
 
     # W2 요청은 실제 수집 API 뷰와 GitHub 웹훅 처리 함수를 탄다. 만들어진 COLLECT Job 은 Slack·GitHub 를
     # 부르지 않고 가짜 수집 단계를 거쳐 실제 처리 경로로 이어져야 한다.

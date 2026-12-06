@@ -18,7 +18,7 @@ CONSISTENCY_COLUMNS = (
 
 FAULT_COLUMNS = (
     '시나리오', 'Worker', '유효/반복', 'reaper 정리', '정리 뒤 Worker 가 끝낸 Job', '상태 덮어쓰기',
-    'RUNNING 잔류(s)', 'STALE 초과 지연(s)', 'makespan(s)',
+    'fencing 차단', 'RUNNING 잔류(s)', '정리 기준 초과 지연(s)', 'makespan(s)',
 )
 
 
@@ -140,6 +140,7 @@ def fault_table(results):
             _fmt(summary.get('faults.reaped'), 0),
             _fmt(summary.get('faults.finished_after_reap'), 0),
             _fmt(summary.get('faults.overwritten'), 0),
+            _fmt(summary.get('faults.fenced'), 0),
             _fmt(summary.get('faults.stuck_seconds')),
             _fmt(summary.get('faults.reap_delay_seconds')),
             _fmt(summary.get('jobs.makespan_seconds')),
