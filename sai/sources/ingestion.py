@@ -3,6 +3,7 @@ from datetime import datetime, timezone as dt_timezone
 
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ImproperlyConfigured
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -14,6 +15,7 @@ from handbook.queries import live_entries
 
 from .chunking import sync_chunks, untranslated_chunks
 from .classifier import CLASSIFIER_VERSION, classify_documents
+from .lease import LeaseLost, ensure_owned, owned, start, update_owned
 from .models import Identity, IngestionJob, Item, RawDocument
 from .slack import SlackClient, SlackError
 
@@ -227,23 +229,47 @@ PROGRESS_EMBEDDED = 60
 PROGRESS_DRAFTED = 80
 
 
+# Job 상태 쓰기는 모두 소유권 조건부다(sources.lease). 소유권을 잃었으면 LeaseLost 로 멈춘다.
 def _set_progress(job, value):
-    job.progress = value
-    job.save(update_fields=['progress'])
+    update_owned(job, progress=value)
 
 
-def _finish(job, errors, collection_failed=False):
+# 처리 단계를 모두 마친 원문을 처리 완료로 바꾼다. 회사 전체 원문이 대상이다.
+def _mark_processed(company_id):
+    RawDocument.objects.filter(
+        company_id=company_id,
+        sync_state=RawDocument.SyncState.CHANGED,
+    ).update(sync_state=RawDocument.SyncState.CURRENT)
+
+
+# 마무리 커밋. 처리 완료 표시(reset_changed)와 Job 완료 기록은 한 트랜잭션이라 함께 반영되거나 함께 빠진다.
+# 정리된 뒤 깨어난 워커가 이 커밋을 하면 회사 전체의 CHANGED 원문을 처리 완료로 바꿔, 다음 작업이 처리할 몫을 지운다.
+# 시작할 때 Job 행을 잠그며 주인인지 확인한다.
+# - 스케줄러가 먼저 정리했으면 여기서 LeaseLost 로 멈춘다. 원문 행은 건드리지도 않는다.
+# - 잠근 뒤에는 스케줄러의 정리가 이 행을 기다렸다가, 커밋 뒤 상태가 바뀐 것을 보고 건너뛴다.
+#   모든 단계를 마친 작업이 마지막 순간에 실패로 바뀌지 않는다.
+# 마지막 UPDATE 도 조건부라, 잠금이 없더라도 소유권을 잃었으면 트랜잭션째 롤백된다.
+def _finish(job, errors, collection_failed=False, reset_changed=False):
     if collection_failed:
-        job.status = IngestionJob.Status.FAILED
+        status = IngestionJob.Status.FAILED
     elif errors:
-        job.status = IngestionJob.Status.PARTIAL
+        status = IngestionJob.Status.PARTIAL
     else:
-        job.status = IngestionJob.Status.SUCCEEDED
+        status = IngestionJob.Status.SUCCEEDED
 
-    job.progress = 100
-    job.errors = errors or None
-    job.completed_at = timezone.now()
-    job.save(update_fields=['status', 'progress', 'errors', 'completed_at', 'entry_count'])
+    with transaction.atomic():
+        if owned(job).select_for_update().values_list('id', flat=True).first() is None:
+            raise LeaseLost(job.id)
+        if reset_changed:
+            _mark_processed(job.company_id)
+        update_owned(
+            job,
+            status=status,
+            progress=100,
+            errors=errors or None,
+            completed_at=timezone.now(),
+            entry_count=job.entry_count,
+        )
 
     return job
 
@@ -253,9 +279,12 @@ def _finish(job, errors, collection_failed=False):
 def process_documents(job, errors=None, collection_failed=False, draft_documents=None):
     errors = errors or []
 
+    # 단계마다 시작 전에 아직 주인인지 확인한다. 소유권을 잃었으면 다음 단계의 LLM 호출과 쓰기를 하지 않는다.
+    # 이미 진행 중인 단계의 쓰기는 막지 못한다. 그 구간은 기존 유니크 제약과 버전 표시(멱등 저장)에 기댄다.
     if draft_documents is not None:
         if not collection_failed:
             try:
+                ensure_owned(job)
                 entries, draft_errors = draft_entries(job.company, documents=draft_documents)
                 errors += draft_errors
                 job.entry_count = len(entries)
@@ -273,13 +302,16 @@ def process_documents(job, errors=None, collection_failed=False, draft_documents
     # 뒷단계가 실패해도 앞단계 결과는 남긴다.
     if not collection_failed:
         try:
+            ensure_owned(job)
             _, classify_errors = classify_documents(job.company_id)
             errors += classify_errors
             _set_progress(job, PROGRESS_CLASSIFIED)
             # 과거 사례 검색용 벡터. 말투 해석과 사례 기반 답변이 여기에 기댄다.
+            ensure_owned(job)
             _, chunk_errors = sync_chunks(job.company)
             errors += chunk_errors
             # 확정 시점에 놓친 규칙을 여기서 거둔다. Day 0 답변이 대부분 여기 걸린다.
+            ensure_owned(job)
             result = finalize_entries(unfinished_entries(job.company))
             errors += [{'scope': 'finalize', **error} for error in result['errors']]
             _set_progress(job, PROGRESS_EMBEDDED)
@@ -287,31 +319,26 @@ def process_documents(job, errors=None, collection_failed=False, draft_documents
             errors.append({'scope': 'classify', 'code': 'openai_not_configured'})
         else:
             try:
+                ensure_owned(job)
                 entries, draft_errors = draft_entries(job.company)
                 errors += draft_errors
                 job.entry_count = len(entries)
                 _set_progress(job, PROGRESS_DRAFTED)
                 # 규칙과 별개로, 사람에게 내려온 지시는 카드로 만든다.
+                ensure_owned(job)
                 _, card_errors = generate_cards(job.company)
                 errors += card_errors
             except ImproperlyConfigured:
                 errors.append({'scope': 'draft', 'code': 'openai_not_configured'})
 
-    if not errors and not collection_failed:
-        RawDocument.objects.filter(
-            company=job.company,
-            sync_state=RawDocument.SyncState.CHANGED,
-        ).update(sync_state=RawDocument.SyncState.CURRENT)
-
-    return _finish(job, errors, collection_failed)
+    return _finish(
+        job, errors, collection_failed, reset_changed=not errors and not collection_failed
+    )
 
 
 # 수집 작업 실행. 워커가 큐에서 꺼내 호출한다.
 def run_ingestion(job, connection):
-    job.status = IngestionJob.Status.RUNNING
-    # 요청 안에서 바로 돌리는 경우에는 워커를 거치지 않는다. 여기서도 시작 시각을 남긴다.
-    job.started_at = job.started_at or timezone.now()
-    job.save(update_fields=['status', 'started_at'])
+    start(job)
 
     errors = []
     collection_failed = False
@@ -330,11 +357,12 @@ def run_ingestion(job, connection):
             workspace_url = client.auth_test().get('url')
             identity_map = build_identity_map(connection)
         except SlackError as exc:
-            job.status = IngestionJob.Status.FAILED
-            job.errors = [{'scope': 'workspace', 'code': exc.code}]
-            job.completed_at = timezone.now()
-            job.save(update_fields=['status', 'errors', 'completed_at'])
-            return job
+            return update_owned(
+                job,
+                status=IngestionJob.Status.FAILED,
+                errors=[{'scope': 'workspace', 'code': exc.code}],
+                completed_at=timezone.now(),
+            )
 
         for index, item in enumerate(items, start=1):
             try:

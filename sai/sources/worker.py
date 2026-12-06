@@ -6,6 +6,7 @@ from datetime import timedelta
 
 from django.db import DatabaseError, IntegrityError, close_old_connections, connection, transaction
 from django.db.models import Exists, OuterRef, Q
+from django.db.models.functions import Now
 from django.utils import timezone
 
 from cards.todos import purge_done
@@ -13,6 +14,7 @@ from qna.services import collect_pending_answers
 
 from .github_ingestion import run_github_ingestion
 from .ingestion import run_ingestion
+from .lease import LeaseKeeper, LeaseLost, grant, update_owned
 from .local_ingestion import run_local_ingestion
 from .models import Connection, IngestionJob, Item
 from .queue import RUNNING_CONSTRAINT, violated_constraint
@@ -34,29 +36,52 @@ SCHEDULE_LOCK_KEY = 1001
 # 건너뛰므로, 회사가 다른 워커 수만큼 연달아 부딪히지 않는 한 두 번째에 끝난다.
 CLAIM_ATTEMPTS = 3
 
-# 이보다 오래 RUNNING 인 작업은 워커가 죽은 것으로 본다.
-# 채널이 많으면 수집만 몇 분 걸리므로 넉넉히 잡는다.
+# lease 가 없는 RUNNING 작업(lease 컬럼이 생기기 전에 시작했거나 claim 을 거치지 않음)은 이보다 오래되면
+# 워커가 죽은 것으로 본다. lease 가 있는 작업은 시작 시각이 아니라 lease 만료로 판단한다.
 STALE_AFTER = timedelta(minutes=30)
 
 
-# 워커가 중간에 내려가면 status 가 RUNNING 에 멈춘 채 아무도 손대지 않는다.
-# 화면에서는 영원히 진행 중으로 보이고 다시 실행할 방법도 없다.
-def reap_stale_jobs(now=None):
-    cutoff = (now or timezone.now()) - STALE_AFTER
-    # started_at 이 비어 있는 작업도 거둔다. started_at 컬럼이 생기기 전에 만들어진 행이
-    # RUNNING 으로 남아 있으면 started_at__lt 는 NULL 을 걸러 내므로 영원히 정리되지 않고,
-    # 그 회사의 주기 작업이 RUNNING 가드에 막혀 통째로 멈춘다.
-    stale = list(
-        IngestionJob.objects.filter(
-            Q(started_at__lt=cutoff) | Q(started_at__isnull=True, created_at__lt=cutoff),
-            status=IngestionJob.Status.RUNNING,
-        )
-    )
-    for job in stale:
-        logger.warning('멈춘 작업을 실패로 정리합니다 job=%s', job.id)
-        _fail(job, 'worker_died')
+# 워커가 죽은 작업의 조건. 워커가 중간에 내려가면 status 가 RUNNING 에 멈춘 채 아무도 손대지 않는다.
+# 화면에서는 영원히 진행 중으로 보이고, 회사의 다음 작업도 회사 배타에 막혀 멈춘다.
+#
+# lease 가 있으면 만료 시각이 지났는지만 본다. 살아 있는 워커는 heartbeat 로 계속 미루므로 오래 걸려도
+# 정리되지 않는다. 비교는 DB 시계(now())로 한다.
+# lease 가 없는 이전 행은 예전 규칙대로 시작 시각만 본다. started_at 이 비어 있는 작업도 거둔다.
+# started_at 컬럼이 생기기 전에 만들어진 행이 RUNNING 으로 남아 있으면 started_at__lt 는 NULL 을 걸러 내므로
+# 영원히 정리되지 않는다.
+def _dead(now):
+    cutoff = now - STALE_AFTER
+    legacy = Q(started_at__lt=cutoff) | Q(started_at__isnull=True, created_at__lt=cutoff)
 
-    return len(stale)
+    return Q(lease_expires_at__lt=Now()) | Q(legacy, lease_expires_at__isnull=True)
+
+
+def reap_stale_jobs(now=None):
+    dead = _dead(now or timezone.now())
+    candidates = IngestionJob.objects.filter(dead, status=IngestionJob.Status.RUNNING).only(
+        'id', 'company_id'
+    )
+
+    return sum(_reap(job, dead) for job in candidates)
+
+
+# 한 작업을 한 문장(조건부 UPDATE)으로 정리한다. 후보를 고른 뒤 heartbeat 가 연장했거나 원래 워커가
+# 마무리했으면, PostgreSQL 이 행 잠금을 잡은 뒤 조건을 다시 평가해 0행이 된다. 둘 중 하나만 반영된다.
+# 원래 워커가 다시 깨어나도 token 조건에 막혀 이 결과를 덮어쓰지 못한다(sources.lease).
+# 만료된 작업을 다시 큐에 넣지는 않는다. 계속 죽는 작업이 무한히 재시도되지 않게 기존 재시도 정책에 맡긴다.
+def _reap(job, dead):
+    reaped = IngestionJob.objects.filter(
+        dead, id=job.id, status=IngestionJob.Status.RUNNING
+    ).update(
+        status=IngestionJob.Status.FAILED,
+        errors=[{'scope': 'worker', 'code': 'worker_died'}],
+        progress=100,
+        completed_at=timezone.now(),
+    )
+    if reaped:
+        logger.warning('워커가 죽은 작업을 실패로 정리합니다 job=%s', job.id)
+
+    return reaped
 
 
 # skip_locked 덕분에 워커를 여러 개 띄워도 같은 작업을 두 번 잡지 않는다.
@@ -84,7 +109,10 @@ def claim_job():
 
                 job.status = IngestionJob.Status.RUNNING
                 job.started_at = timezone.now()
-                job.save(update_fields=['status', 'started_at'])
+                # 소유권(lease)도 같은 트랜잭션에서 받는다. 만료 시각은 DB 시계로 계산해 저장하고 읽어 온다.
+                lease_fields = grant(job)
+                job.save(update_fields=['status', 'started_at', *lease_fields])
+                job.refresh_from_db(fields=['lease_expires_at'])
 
             return job
         except IntegrityError as error:
@@ -98,18 +126,35 @@ def claim_job():
     return None
 
 
+# 소유권이 없으면 LeaseLost. 스케줄러가 이미 정리한 결과를 덮어쓰지 않는다.
 def _fail(job, code):
-    job.status = IngestionJob.Status.FAILED
-    job.errors = [{'scope': 'worker', 'code': code}]
-    job.progress = 100
-    job.completed_at = timezone.now()
-    job.save(update_fields=['status', 'errors', 'progress', 'completed_at'])
+    return update_owned(
+        job,
+        status=IngestionJob.Status.FAILED,
+        errors=[{'scope': 'worker', 'code': code}],
+        progress=100,
+        completed_at=timezone.now(),
+    )
 
-    return job
+
+# 소유권을 잃은 작업. 스케줄러가 이미 실패로 정리했고, 회사의 다음 작업이 다른 워커에서 돌고 있을 수 있다.
+# 상태도 마무리 기록도 쓰지 않고 멈춘다. 이 로그 한 줄이 fencing 으로 멈춘 작업 하나다.
+def _lease_lost(job):
+    logger.warning('소유권을 잃어 작업을 멈춥니다. 상태와 마무리 기록은 쓰지 않습니다 job=%s', job.id)
 
 
 # 여기서 예외가 새어 나가면 워커 루프가 죽고 큐가 멈춘다. 전부 잡아서 작업만 실패시킨다.
+# 실행하는 동안 다른 스레드가 lease 를 연장한다.
 def run_job(job):
+    with LeaseKeeper(job):
+        try:
+            return _run_job(job)
+        except LeaseLost:
+            _lease_lost(job)
+            return job
+
+
+def _run_job(job):
     items = list(
         Item.objects.filter(
             company_id=job.company_id,
@@ -159,6 +204,8 @@ def run_job(job):
     started = time.monotonic()
     try:
         result = runner(job, active_connection)
+    except LeaseLost:
+        raise
     except Exception:
         logger.exception(
             '수집 작업 실패 job=%s 소요=%.1fs', job.id, time.monotonic() - started
