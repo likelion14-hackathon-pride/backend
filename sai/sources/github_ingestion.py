@@ -5,6 +5,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from .github import GitHubError
+from .lease import start, update_owned
 from .models import Identity, IngestionJob, Item, RawDocument
 from .services import github_client
 
@@ -220,9 +221,7 @@ def ingest_repository(item, client):
 def run_github_ingestion(job, connection):
     from .ingestion import PROGRESS_COLLECTED, _set_progress, process_documents
 
-    job.status = IngestionJob.Status.RUNNING
-    job.started_at = job.started_at or timezone.now()
-    job.save(update_fields=['status', 'started_at'])
+    start(job)
 
     items = list(
         Item.objects.filter(
@@ -232,12 +231,13 @@ def run_github_ingestion(job, connection):
         ).order_by('id')
     )
     if not items:
-        job.status = IngestionJob.Status.FAILED
-        job.errors = [{'scope': 'github', 'code': 'no_repository_registered'}]
-        job.progress = 100
-        job.completed_at = timezone.now()
-        job.save(update_fields=['status', 'errors', 'progress', 'completed_at'])
-        return job
+        return update_owned(
+            job,
+            status=IngestionJob.Status.FAILED,
+            errors=[{'scope': 'github', 'code': 'no_repository_registered'}],
+            progress=100,
+            completed_at=timezone.now(),
+        )
 
     errors = []
     collection_failed = False

@@ -5,6 +5,7 @@ from django.utils import timezone
 
 from .file_extraction import FileExtractionError, extract_file_text, split_file_text
 from .classifier import CLASSIFIER_VERSION
+from .lease import start
 from .local_files import LocalFileStorageError, download_file
 from .models import IngestionJob, Item, RawDocument
 
@@ -87,9 +88,7 @@ def ingest_local_file(item):
 def run_local_ingestion(job, connection):
     from .ingestion import PROGRESS_COLLECTED, _set_progress, process_documents
 
-    job.status = IngestionJob.Status.RUNNING
-    job.started_at = job.started_at or timezone.now()
-    job.save(update_fields=['status', 'started_at'])
+    start(job)
 
     items = list(
         Item.objects.filter(
