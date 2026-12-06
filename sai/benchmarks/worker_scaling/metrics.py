@@ -30,6 +30,8 @@ SUMMARY_PATHS = (
     'faults.overwritten',
     'faults.stuck_seconds',
     'faults.reap_delay_seconds',
+    'faults.fenced',
+    'faults.heartbeats',
     'database.lock_wait.max',
     'database.lock_wait.samples_with_wait',
     'database.rollbacks',
@@ -188,8 +190,8 @@ def request_summary(records):
     }
 
 
-# W3: reaper 가 정리한 Job 과 그 뒤에 일어난 일. events 는 Worker 기록(job_start, job, reap),
-# fault 는 runner 가 넣은 장애 기록이다. 시각은 모두 측정 시작부터의 초다.
+# W3: reaper 가 정리한 Job 과 그 뒤에 일어난 일. events 는 Worker 기록(job_start, job, heartbeat, fenced)과
+# 스케줄러 기록(reap), fault 는 runner 가 넣은 장애 기록이다. 시각은 모두 측정 시작부터의 초다.
 # 장애가 실제로 대상 Worker 에 걸렸는지 본다. kill 이면 대상 Job 을 끝내지 못해야 하고, pause 면 재개한 뒤에 끝내야 한다.
 # 멈춘 동안 끝났다면 Worker 가 아닌 다른 프로세스(예: 런처)를 멈춘 것이다. 장애가 없으면 None.
 def fault_applied(fault, events):
@@ -209,6 +211,22 @@ def fault_applied(fault, events):
     return end is not None and end >= fault['resumed_at']
 
 
+# reaper 가 정리해도 되는 가장 이른 시각. lease 가 없으면 시작 후 STALE, 있으면 마지막 연장(없으면 claim) 후 LEASE 다.
+# 두 시간은 같은 값(--stale-seconds)을 쓴다. 연장 시각은 Worker 가 연장 직후 남긴 호스트 시각이라 ms 단위로 어긋날 수 있다.
+def _reapable_at(job, events, until, stale_seconds):
+    started = job.get('started')
+    base = started
+    if job.get('leased'):
+        renewals = [
+            event['time'] for event in events
+            if event.get('type') == 'heartbeat' and event['job'] == job['id']
+            and event.get('renewed') and event['time'] <= until
+        ]
+        base = max(renewals, default=started)
+
+    return None if base is None else base + stale_seconds
+
+
 def fault_metrics(jobs, events, fault, stale_seconds):
     jobs_by_id = {job['id']: job for job in jobs}
     finished = {event['job']: event for event in events if event.get('type') == 'job'}
@@ -217,14 +235,14 @@ def fault_metrics(jobs, events, fault, stale_seconds):
     for reap in sorted(
         (event for event in events if event.get('type') == 'reap'), key=lambda event: event['time']
     ):
-        job = jobs_by_id.get(reap['job']) or {}
+        job = jobs_by_id.get(reap['job']) or {'id': reap['job']}
         run_end = finished.get(reap['job'])
-        started = job.get('started')
+        reapable_at = _reapable_at(job, events, reap['time'], stale_seconds)
         details.append({
             'job': reap['job'],
             'reaped_at': reap['time'],
-            # STALE 를 넘긴 뒤 reaper 가 실제로 돌기까지 더 걸린 시간. 큐가 비어야 스케줄러가 돈다.
-            'reap_delay_seconds': None if started is None else reap['time'] - (started + stale_seconds),
+            # 정리해도 되는 시각(STALE 또는 lease 만료)이 지난 뒤 reaper 가 실제로 돌기까지 더 걸린 시간.
+            'reap_delay_seconds': None if reapable_at is None else reap['time'] - reapable_at,
             # 정리된 뒤에 원래 Worker 가 run_job 을 끝냈다. 죽은 것이 아니라 살아 있거나 멈춰 있었다.
             'finished_after_reap': run_end is not None and run_end['end'] > reap['time'],
             'final_status': job.get('status'),
@@ -248,6 +266,12 @@ def fault_metrics(jobs, events, fault, stale_seconds):
         # 죽은 Worker 의 Job 이 RUNNING 으로 남아 있던 시간 (W3-kill)
         'stuck_seconds': stuck,
         'reap_delay_seconds': max(delays) if delays else None,
+        # 소유권을 잃고 깨어난 Worker 가 상태·마무리 기록을 쓰지 않고 멈춘 횟수 (fencing)
+        'fenced': sum(1 for event in events if event.get('type') == 'fenced'),
+        # 성공한 lease 연장 횟수. 장시간 Job 이 정리되지 않은 이유다.
+        'heartbeats': sum(
+            1 for event in events if event.get('type') == 'heartbeat' and event.get('renewed')
+        ),
         'details': details,
     }
 

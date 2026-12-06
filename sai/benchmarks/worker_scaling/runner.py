@@ -229,10 +229,12 @@ def _job_rows(origin):
             'created': seconds(row['created_at']),
             'started': seconds(row['started_at']),
             'completed': seconds(row['completed_at']),
+            # claim 에서 lease 를 받았는가. lease 가 생기기 전 코드로 잰 결과에는 이 값이 없다.
+            'leased': row['lease_token'] is not None,
         }
         for row in IngestionJob.objects.order_by('id').values(
             'id', 'company_id', 'connection_id', 'kind', 'status',
-            'created_at', 'started_at', 'completed_at',
+            'created_at', 'started_at', 'completed_at', 'lease_token',
         )
     ]
 
@@ -304,8 +306,10 @@ def run_config(options, companies):
             'rounds': options.rounds,
         }
     if options.fault:
-        # Worker 는 이 값으로 reaper 를 켜고 STALE_AFTER·SCHEDULE_EVERY 를 줄인다.
+        # 스케줄러는 이 값으로 reaper 를 켜고 STALE_AFTER·SCHEDULE_EVERY 를 줄인다.
         config['reaper'] = [options.stale_seconds, options.schedule_seconds]
+        # Worker 는 같은 시간을 lease 로 쓴다. 개선 전(STALE_AFTER)과 개선 후(lease 만료)의 기준 시간을 맞춘다.
+        config['lease'] = [options.stale_seconds, options.heartbeat_seconds]
         config['fault'] = {
             'kind': options.fault,
             'target_factor': options.target_factor,
@@ -475,7 +479,8 @@ def run(options, report=print):
             faults = result['faults']
             line += (
                 f' reaped={faults["reaped"]} finished_after_reap={faults["finished_after_reap"]}'
-                f' overwritten={faults["overwritten"]} stuck={_fmt(faults["stuck_seconds"])}s'
+                f' overwritten={faults["overwritten"]} fenced={faults["fenced"]}'
+                f' stuck={_fmt(faults["stuck_seconds"])}s'
             )
         if result['problems']:
             line += f' problems={result["problems"]}'
