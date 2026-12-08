@@ -498,6 +498,92 @@ git checkout <benchmark-package-commit> -- sai/benchmarks
 1. 같은 모델 설정으로 두 커밋 비교
 2. 각 커밋의 실제 운영 모델 설정으로 제품 버전 비교
 
+## Worker 확장 측정
+
+`benchmarks.worker_scaling` 은 수집 작업 큐(`sources_ingestionjob`)와 Worker 구조의 처리량·정합성·장애
+복구를 같은 조건에서 다시 잰다.
+
+- AI 단계만 지연을 통제한 가짜로 바꾼다.
+- claim, `run_job`, 상태 저장, lease 는 실제 코드를 실행한다.
+- Worker 는 별도 프로세스로 띄운다(`run_jobs --no-schedule` 과 같은 루프).
+
+### 안전장치
+
+- 이름이 `_bench` 로 끝나는 DB 에서만 실행한다. 다른 이름이면 시작하기 전에 멈춘다.
+- 실행마다 그 DB 의 데이터를 모두 지운다. 운영·개발 DB 와 같은 서버를 쓰더라도 DB 이름을 반드시 따로 둔다.
+- DB 가 없으면 만들고 마이그레이션을 적용한다.
+- 외부 API 를 호출하지 않는다.
+- 결과 JSON 은 `benchmarks/results/worker_scaling/` 에 저장한다. 이 경로는 `.gitignore` 대상이라 저장소에 올라가지 않는다.
+
+### 명령
+
+`sai` 디렉터리에서 실행한다. DB 접속 정보는 `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` 환경변수를 쓴다.
+DB 이름은 `--database` 로 준다.
+
+```powershell
+# 확장성: 회사 64곳에 Job 하나씩, Worker 1·2·4·8개
+poetry run python -m benchmarks.worker_scaling run --scenario W1 --workers 4 --repeat 3 --db-container sai-bench-db
+
+# 정합성: 회사마다 수집 요청을 동시에, 그리고 주기적으로 보낸다
+poetry run python -m benchmarks.worker_scaling run --scenario W2 --workers 4 --repeat 3
+
+# 장애: 장시간 Job, 실행 중 강제 종료, 일시 정지 (lease·heartbeat·스케줄 주기를 줄여 잰다)
+poetry run python -m benchmarks.worker_scaling run --scenario W3-kill --workers 2 --repeat 3
+
+# 실행 계획: 끝난 Job 이력을 넣고 claim·reaper·enqueue·heartbeat 쿼리를 EXPLAIN (ANALYZE, BUFFERS)
+poetry run python -m benchmarks.worker_scaling explain --history 1000 10000 100000 1000000
+
+# 결과 JSON 여러 개를 Markdown 표로
+poetry run python -m benchmarks.worker_scaling report <결과 JSON> <결과 JSON>
+```
+
+시나리오는 다음과 같다.
+
+| 시나리오 | 내용 |
+| --- | --- |
+| `W1` | 회사마다 PROCESS Job 1개. Worker 수에 따른 처리량 |
+| `W1-skew` | 첫 Job 만 8배 길게. 긴 Job 이 다른 회사를 막는지 |
+| `W2` | 수집 API·GitHub 웹훅 요청을 동시에 보낸 뒤 주기적으로 더 보냄. 중복 생성·같은 회사 동시 실행·중복 분류 |
+| `W3-long` | 정리 기준 시간의 약 3배 걸리는 살아 있는 Job. 오정리 여부 |
+| `W3-kill` | 실행 중 Worker 강제 종료. RUNNING 으로 남는 시간 |
+| `W3-pause` | 실행 중 Worker 일시 정지. 정리된 뒤 돌아온 Worker 가 결과를 덮어쓰는지 |
+
+- `--db-container` 를 주면 측정하는 동안 `docker stats` 로 PostgreSQL 컨테이너의 CPU·메모리를 샘플링한다.
+- 지연·오류율·요청 수 등 나머지 옵션은 `--help` 로 확인한다.
+- `explain` 은 개선 전 쿼리와 개선 전 스키마(부분 유니크 인덱스·claim 인덱스 없음)도 같은 데이터에서 잰다.
+  인덱스는 트랜잭션 안에서 지우고 롤백한다.
+
+### 개선 전후 비교와 문서 수치 검사
+
+개선 전 커밋은 별도 worktree 에서 같은 명령으로 잰다. 개선 전과 후는 서로 다른 `_bench` DB 를 쓴다
+(마이그레이션 상태가 다르다). 결과 파일 이름에 커밋 해시가 들어간다.
+
+```powershell
+git worktree add ../backend-before <개선 전 커밋>
+```
+
+비교에 쓸 결과 파일은 manifest JSON 에 적는다.
+
+```json
+{
+  "before": "<개선 전 커밋>",
+  "after": "<개선 후 커밋>",
+  "results": ["<결과 파일 이름>", "..."],
+  "explain": "<explain 결과 파일 이름>"
+}
+```
+
+`doc` 은 문서의 `<!-- results:이름 -->` 와 `<!-- /results:이름 -->` 사이를 결과 JSON 에서 다시 계산한 표로
+채운다. 루트 README 의 측정 결과 표(`summary`)도 이 명령으로 만들었다. 수치를 손으로 옮기지 않는다.
+
+```powershell
+# 문서 블록을 결과로 채운다
+poetry run python -m benchmarks.worker_scaling doc manifest.json ../README.md --write
+
+# 문서 수치가 결과와 같은지 검사한다. 다르면 다른 블록을 알려 주고 1 로 끝난다
+poetry run python -m benchmarks.worker_scaling doc manifest.json ../README.md
+```
+
 ## 측정 지표
 
 - Classification: accuracy, macro F1, label별 precision/recall/F1
