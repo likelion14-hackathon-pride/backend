@@ -1,16 +1,19 @@
+import json
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from django.db import IntegrityError, connection
+from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.test import TestCase, TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from accounts.models import Membership, User
 from companies.models import Company
 
+from . import worker
 from .github_webhook import handle_github_event
 from .models import Connection, IngestionJob, Item
 from .queue import QUEUED_CONSTRAINT, EnqueueConflict, enqueue_job
@@ -230,3 +233,78 @@ class QueueConstraintMigrationTests(TransactionTestCase):
         # 인덱스가 생겼다.
         with self.assertRaises(IntegrityError):
             job([second.id])
+
+
+class _Rollback(Exception):
+    pass
+
+
+# S3(#156): claim 은 대기 Job 을 claim 인덱스로 찾는다. 이 인덱스가 없으면 플래너가 PK 를 id 순으로 읽다가
+# 처음 만나는 QUEUED 를 고르는데, 대기 Job 은 가장 최근 행이라 끝난 Job 이력을 모두 지나야 만난다.
+class ClaimIndexTests(TestCase):
+    INDEX = 'queued_job_claim_order'
+
+    def test_index_holds_only_queued_jobs_in_id_order(self):
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT pg_get_indexdef(x.indexrelid), x.indisvalid
+                FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid
+                WHERE c.relname = %s
+                """,
+                [self.INDEX],
+            )
+            row = cursor.fetchone()
+
+        self.assertIsNotNone(row, f'{self.INDEX} 인덱스가 없습니다')
+        definition, valid = row
+        self.assertIn('sources_ingestionjob USING btree (id)', definition)
+        self.assertIn("WHERE ((status)::text = 'QUEUED'::text)", definition)
+        # CREATE INDEX CONCURRENTLY 가 도중에 실패하면 INVALID 인덱스가 남고 플래너가 쓰지 않는다.
+        self.assertTrue(valid)
+
+    # 실제 claim_job 이 보내는 SQL 을 잡아 실행 계획을 본다.
+    def claim_sql(self):
+        with CaptureQueriesContext(connection) as queries:
+            try:
+                with transaction.atomic():
+                    self.assertIsNotNone(worker.claim_job())
+                    raise _Rollback
+            except _Rollback:
+                pass
+
+        return next(query['sql'] for query in queries if 'SKIP LOCKED' in query['sql'])
+
+    def test_claim_reads_queued_jobs_through_the_index_not_the_history(self):
+        companies = [
+            Company.objects.create(name=f'이력{number}', code=f'CLAIM{number:03d}') for number in range(4)
+        ]
+        now = timezone.now()
+        IngestionJob.objects.bulk_create(
+            IngestionJob(
+                company=companies[number % 4], kind=Kind.PROCESS, status=Status.SUCCEEDED,
+                started_at=now, completed_at=now,
+            )
+            for number in range(5_000)
+        )
+        # 대기 Job 은 이력보다 id 가 크다. 한 회사는 실행 중이라 그 회사의 대기 Job 은 건너뛴다.
+        IngestionJob.objects.create(company=companies[0], kind=Kind.PROCESS, status=Status.RUNNING)
+        for company in companies[:3]:
+            IngestionJob.objects.create(company=company, kind=Kind.PROCESS)
+        with connection.cursor() as cursor:
+            cursor.execute('ANALYZE sources_ingestionjob')
+
+        with connection.cursor() as cursor:
+            cursor.execute(f'EXPLAIN (FORMAT JSON) {self.claim_sql()}')
+            plan = cursor.fetchone()[0]
+        plan = json.loads(plan) if isinstance(plan, str) else plan
+
+        def index_names(node):
+            if 'Index Name' in node:
+                yield node['Index Name']
+            for child in node.get('Plans', []):
+                yield from index_names(child)
+
+        names = set(index_names(plan[0]['Plan']))
+        self.assertIn(self.INDEX, names)
+        self.assertNotIn('sources_ingestionjob_pkey', names)
