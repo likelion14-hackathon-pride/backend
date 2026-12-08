@@ -236,3 +236,13 @@ class IngestionJob(models.Model):
                 name='uniq_queued_job_per_connection_kind',
             ),
         ]
+        indexes = [
+            # claim(worker.claim_job)은 대기 Job 중 가장 작은 id 를 고른다. 이 인덱스가 없으면 플래너가 PK 를
+            # id 순으로 읽다가 처음 만나는 QUEUED 를 고르는데, 대기 Job 은 가장 최근 행이라 끝난 Job 이력을
+            # 모두 지나야 만난다(이력에 비례). 대기 Job 만 담아 크기가 큐 길이에만 비례한다.
+            models.Index(
+                fields=['id'],
+                condition=models.Q(status='QUEUED'),
+                name='queued_job_claim_order',
+            ),
+        ]
