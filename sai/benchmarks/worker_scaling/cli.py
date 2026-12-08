@@ -1,6 +1,7 @@
 import argparse
 
 from .database import DEFAULT_DATABASE
+from .explain import DEFAULT_HISTORY
 from .fake_pipeline import DEFAULT_COLLECT_SECONDS, DEFAULT_STAGE_SECONDS
 from .seed import DEFAULT_COMPANIES, SCENARIOS
 
@@ -119,6 +120,41 @@ def build_parser():
     report = subparsers.add_parser('report', help='결과 JSON 여러 개를 Markdown 표로 출력')
     report.add_argument('results', nargs='+')
 
+    explain = subparsers.add_parser(
+        'explain', help='Job 이력을 넣고 claim·reaper·enqueue·heartbeat 쿼리의 실행 계획을 비교',
+        description=(
+            '실제 코드가 보내는 SQL 을 잡아 EXPLAIN (ANALYZE, BUFFERS) 로 반복 실행한다. '
+            '개선 전 claim·reaper 와 부분 유니크 인덱스가 없는 스키마도 같은 데이터에서 잰다 (트랜잭션 안에서 지우고 롤백).'
+        ),
+    )
+    explain.add_argument(
+        '--history', type=_positive_int, nargs='+', default=list(DEFAULT_HISTORY),
+        help='끝난 Job 이력 건수. 여러 개를 주면 차례로 잰다',
+    )
+    explain.add_argument('--companies', type=_positive_int, default=200)
+    explain.add_argument('--queued', type=_positive_int, default=64, help='대기 Job 수 (회사마다 1개)')
+    explain.add_argument(
+        '--running', type=_positive_int, default=8,
+        help='실행 중 Job 수. 이 회사들의 대기 Job 은 회사 배타로 claim 되지 않는다',
+    )
+    explain.add_argument('--expired', type=_positive_int, default=2, help='실행 중 Job 가운데 lease 가 만료된 수')
+    explain.add_argument('--repeat', type=_positive_int, default=7, help='쿼리마다 EXPLAIN ANALYZE 반복 횟수')
+    explain.add_argument('--seed', type=int, default=42)
+    explain.add_argument('--database', default=DEFAULT_DATABASE)
+    explain.add_argument('--output-dir', help='기본값: benchmarks/results/worker_scaling')
+
+    doc = subparsers.add_parser(
+        'doc', help='결과 JSON 으로 결과 문서의 표·그래프를 채우거나(--write) 문서 수치가 맞는지 검사',
+        description=(
+            '문서의 <!-- results:이름 --> 와 <!-- /results:이름 --> 사이를 결과 JSON 에서 다시 계산한 값으로 만든다. '
+            '--write 가 없으면 바꾸지 않고 다른 블록만 알려 주며, 하나라도 다르면 1 로 끝난다.'
+        ),
+    )
+    doc.add_argument('manifest', help='비교할 결과 파일 목록 JSON (before, after, results, explain)')
+    doc.add_argument('document', help='결과 문서 Markdown')
+    doc.add_argument('--write', action='store_true')
+    doc.add_argument('--results-dir', help='결과 파일 위치. 기본값: benchmarks/results/worker_scaling')
+
     # runner 가 하위 프로세스로 띄우는 내부 명령이다.
     worker = subparsers.add_parser('worker', help=argparse.SUPPRESS)
     worker.add_argument('--run-dir', required=True)
@@ -150,6 +186,19 @@ def main(argv=None):
 
         print(markdown_table(load(options.results)))
         return 0
+
+    if options.command == 'explain':
+        from .explain import run as run_explain
+
+        if not 0 < options.expired < options.running < options.queued <= options.companies:
+            parser.error('0 < --expired < --running < --queued <= --companies 여야 합니다')
+        run_explain(options)
+        return 0
+
+    if options.command == 'doc':
+        from .results_doc import main as run_doc
+
+        return run_doc(options)
 
     from .runner import DEFAULT_OUTPUT_DIR, run
 
