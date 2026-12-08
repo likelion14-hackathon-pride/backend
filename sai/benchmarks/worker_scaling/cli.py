@@ -110,6 +110,10 @@ def build_parser():
     w3.add_argument('--fault-after', type=_non_negative, default=1.0, help='대상 Job 시작 후 장애까지(초)')
     w3.add_argument('--pause-seconds', type=_positive, help='W3-pause 정지 시간. 기본값: STALE 의 2배')
     run.add_argument('--database', default=DEFAULT_DATABASE)
+    run.add_argument(
+        '--db-container',
+        help='PostgreSQL 컨테이너 이름. 주면 측정하는 동안 docker stats 로 CPU·메모리를 샘플링한다',
+    )
     run.add_argument('--output-dir', help='기본값: benchmarks/results/worker_scaling')
 
     report = subparsers.add_parser('report', help='결과 JSON 여러 개를 Markdown 표로 출력')

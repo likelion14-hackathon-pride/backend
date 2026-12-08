@@ -21,11 +21,14 @@ from .database import (
 from .faults import FaultInjector
 from .load import LoadGenerator
 from .metrics import (
+    claim_retries,
+    container_summary,
     duplicate_processing,
     fault_metrics,
     job_metrics,
     lock_wait_summary,
     median_summary,
+    parse_container_stats,
     request_summary,
     worker_metrics,
 )
@@ -45,6 +48,9 @@ DEFAULT_OUTPUT_DIR = SAI_DIR / 'benchmarks' / 'results' / 'worker_scaling'
 
 READY_TIMEOUT_SECONDS = 120
 LOCK_SAMPLE_SECONDS = 0.2
+# docker stats 한 번이 CPU 사용률을 재느라 1초 남짓 걸린다. 실제 샘플 간격은 약 2초다.
+CONTAINER_SAMPLE_SECONDS = 1.0
+CONTAINER_STATS_TIMEOUT_SECONDS = 15
 # Worker 가 끝난 뒤 pg_stat_database 통계가 반영될 때까지 잠깐 기다린다.
 STATS_SETTLE_SECONDS = 1.0
 # 스케줄러는 stop 파일을 보면 진행 중인 한 바퀴만 마치고 끝난다.
@@ -116,6 +122,48 @@ class LockMonitor:
         self._thread.join()
 
 
+def container_stats(container):
+    output = subprocess.run(
+        ['docker', 'stats', '--no-stream', '--format', '{{json .}}', container],
+        capture_output=True, text=True, encoding='utf-8', check=True,
+        timeout=CONTAINER_STATS_TIMEOUT_SECONDS,
+    ).stdout
+
+    return parse_container_stats(output.strip())
+
+
+# PostgreSQL 컨테이너의 CPU·메모리. 실패하면(docker 없음, 이름 틀림) 샘플링만 멈추고 측정은 계속한다.
+class ContainerMonitor:
+    def __init__(self, container, interval=CONTAINER_SAMPLE_SECONDS, sample=container_stats):
+        self.container = container
+        self.interval = interval
+        self.sample = sample
+        self.samples = []
+        self.error = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                self.samples.append(self.sample(self.container))
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                self.error = repr(exc)
+                return
+            self._stop.wait(self.interval)
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(CONTAINER_STATS_TIMEOUT_SECONDS + 1)
+
+    def summary(self):
+        return {'name': self.container, **container_summary(self.samples), 'error': self.error}
+
+
 def _spawn(run_dir, log_name, args):
     env = {**os.environ, 'PYTHONIOENCODING': 'utf-8'}
     log = open(run_dir / log_name, 'w', encoding='utf-8')
@@ -155,12 +203,16 @@ def _stop_scheduler(run_dir, scheduler):
         return None
 
 
-def _log_tail(run_dir, log_name, lines=20):
+def _read_log(run_dir, log_name):
     path = run_dir / log_name
     if not path.exists():
         return ''
 
-    return '\n'.join(path.read_text(encoding='utf-8', errors='replace').splitlines()[-lines:])
+    return path.read_text(encoding='utf-8', errors='replace')
+
+
+def _log_tail(run_dir, log_name, lines=20):
+    return '\n'.join(_read_log(run_dir, log_name).splitlines()[-lines:])
 
 
 def _wait_ready(run_dir, processes, scheduler=None):
@@ -295,6 +347,7 @@ def run_config(options, companies):
         'seed': options.seed,
         'idle_seconds': options.idle_seconds,
         'stop_after_idle': options.effective_stop_after_idle,
+        'db_container': getattr(options, 'db_container', None),
         'gate_timeout_seconds': READY_TIMEOUT_SECONDS * 2,
         'companies': companies,
     }
@@ -352,7 +405,7 @@ def run_once(options, run_dir):
     processes = _start_workers(run_dir, options.workers)
     scheduler = _start_scheduler(run_dir) if 'reaper' in config else None
     scheduler_exit = None
-    monitor = load = injector = None
+    monitor = container = load = injector = None
     try:
         _wait_ready(run_dir, processes, scheduler)
         before = database_stats()
@@ -365,6 +418,8 @@ def run_once(options, run_dir):
         origin = timezone.now()
         IngestionJob.objects.update(created_at=origin)
         monitor = LockMonitor().start()
+        if getattr(options, 'db_container', None):
+            container = ContainerMonitor(options.db_container).start()
         (run_dir / 'gate').write_text(origin.isoformat(), encoding='utf-8')
         if load is not None:
             load.start()
@@ -384,12 +439,16 @@ def run_once(options, run_dir):
             injector.stop()
         if monitor is not None:
             monitor.stop()
+        if container is not None:
+            container.stop()
         _stop_workers(processes + ([scheduler] if scheduler is not None else []))
 
     time.sleep(STATS_SETTLE_SECONDS)
     after = database_stats()
 
     jobs = _job_rows(origin)
+    # 원시 Job 시각. 지표를 나중에 다른 정의로 다시 계산할 수 있게 남긴다.
+    _write_jsonl(run_dir / 'jobs.jsonl', jobs)
     # Worker 기록(events-w*)과 스케줄러의 reaper 기록(events-scheduler)
     events = _relative(_read_jsonl(sorted(run_dir.glob('events-*.jsonl'))), origin)
     usages = [
@@ -398,18 +457,24 @@ def run_once(options, run_dir):
     ]
     exit_codes = [process.returncode for process, _ in processes]
     job_summary = job_metrics(jobs)
+    logs = [_read_log(run_dir, f'worker-{worker_id}.log') for worker_id in range(options.workers)]
 
     result = {
         'origin': origin.isoformat(),
         'run_dir': f'runs/{run_dir.name}',
         'jobs': job_summary,
         'processing': duplicate_processing(events),
-        'workers': {**worker_metrics(events, usages, options.workers), 'exit_codes': exit_codes},
+        'workers': {
+            **worker_metrics(events, usages, options.workers),
+            'exit_codes': exit_codes,
+            'claim_retries': claim_retries(logs),
+        },
         'database': {
             'lock_wait': {**lock_wait_summary(monitor.samples), 'error': monitor.error},
             'commits': after['commits'] - before['commits'],
             'rollbacks': after['rollbacks'] - before['rollbacks'],
             'deadlocks': after['deadlocks'] - before['deadlocks'],
+            'container': container.summary() if container is not None else None,
         },
     }
     problems = []

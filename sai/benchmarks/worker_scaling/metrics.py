@@ -1,3 +1,4 @@
+import json
 import math
 import statistics
 from collections import Counter, defaultdict
@@ -34,11 +35,26 @@ SUMMARY_PATHS = (
     'faults.heartbeats',
     'database.lock_wait.max',
     'database.lock_wait.samples_with_wait',
+    'database.commits',
     'database.rollbacks',
     'database.deadlocks',
+    'database.container.cpu_percent_mean',
+    'database.container.cpu_percent_max',
+    'database.container.memory_bytes_max',
     'workers.cpu_seconds_total',
     'workers.peak_memory_bytes_max',
+    'workers.claim_retries.total',
 )
+
+# sources.worker.claim_job 이 같은 회사 Job 이 먼저 시작돼 claim 을 다시 고를 때 남기는 INFO 로그.
+CLAIM_RETRY_MESSAGE = '같은 회사 작업이 먼저 시작돼 다시 고릅니다'
+
+# docker stats 의 메모리 표기 단위 (go-units: 10진 kB·MB·GB, 2진 KiB·MiB·GiB)
+SIZE_UNITS = {
+    'B': 1,
+    'kB': 1000, 'KB': 1000, 'MB': 1000 ** 2, 'GB': 1000 ** 3, 'TB': 1000 ** 4,
+    'KiB': 1024, 'MiB': 1024 ** 2, 'GiB': 1024 ** 3, 'TiB': 1024 ** 4,
+}
 
 
 # numpy 기본값(linear)과 같은 방식. 표본이 64개 정도라 보간 방식에 따라 p95가 꽤 달라지므로 방식을 고정한다.
@@ -302,6 +318,46 @@ def worker_metrics(events, usages, worker_count):
         'cpu_seconds_total': sum(known_cpu) if known_cpu else None,
         'peak_memory_bytes': memory,
         'peak_memory_bytes_max': max(known_memory) if known_memory else None,
+    }
+
+
+# logs 는 Worker 순서대로 각 Worker 로그 전체 문자열이다. 개선 전 코드는 이 로그가 없어 항상 0이다.
+def claim_retries(logs):
+    counts = [log.count(CLAIM_RETRY_MESSAGE) for log in logs]
+
+    return {'per_worker': counts, 'total': sum(counts)}
+
+
+def parse_size(text):
+    number = text.rstrip('BKMGTikb')
+    unit = text[len(number):]
+    if unit not in SIZE_UNITS:
+        raise ValueError(f'알 수 없는 크기 단위: {text!r}')
+
+    return float(number) * SIZE_UNITS[unit]
+
+
+# `docker stats --no-stream --format "{{json .}}" 컨테이너` 한 줄. CPU % 는 코어 하나가 100% 라 100을 넘을 수 있다.
+def parse_container_stats(line):
+    stats = json.loads(line)
+    used = stats['MemUsage'].split('/')[0].strip()
+
+    return {
+        'cpu_percent': float(stats['CPUPerc'].rstrip('%')),
+        'memory_bytes': parse_size(used),
+    }
+
+
+def container_summary(samples):
+    cpu = [sample['cpu_percent'] for sample in samples]
+    memory = [sample['memory_bytes'] for sample in samples]
+
+    return {
+        'samples': len(samples),
+        'cpu_percent_mean': statistics.fmean(cpu) if cpu else None,
+        'cpu_percent_p95': percentile(cpu, 95),
+        'cpu_percent_max': max(cpu, default=None),
+        'memory_bytes_max': max(memory, default=None),
     }
 
 
