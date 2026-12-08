@@ -98,12 +98,13 @@ def seed_history(history, companies, queued, running, expired, seed=42):
     statuses = [status for status, weight in HISTORY_STATUSES for _ in range(weight)]
     kinds = [IngestionJob.Kind.COLLECT, IngestionJob.Kind.PROCESS]
     span = HISTORY_DAYS * 24 * 3600
-    jobs = []
-    for number in range(history):
+
+    def history_job(number):
         index = number % companies
         started = now - timedelta(seconds=span * (history - number) / history)
         completed = started + timedelta(seconds=rng.uniform(30, 300))
-        jobs.append(IngestionJob(
+
+        return IngestionJob(
             company=company_rows[index],
             connection=connections[index],
             kind=rng.choice(kinds),
@@ -115,8 +116,13 @@ def seed_history(history, companies, queued, running, expired, seed=42):
             lease_token=uuid.uuid4(),
             lease_expires_at=completed + timedelta(seconds=60),
             claimed_by='bench:history',
-        ))
-    IngestionJob.objects.bulk_create(jobs, batch_size=BULK_BATCH)
+        )
+
+    # 100만 건을 한 번에 만들면 모델 객체만으로 메모리를 크게 쓴다. 묶음마다 넣는다.
+    for start in range(0, history, BULK_BATCH):
+        IngestionJob.objects.bulk_create(
+            [history_job(number) for number in range(start, min(start + BULK_BATCH, history))]
+        )
     # created_at 은 auto_now_add 라 bulk_create 가 지금 시각으로 채운다. 시작 직전으로 되돌린다.
     IngestionJob.objects.update(created_at=F('started_at') - timedelta(seconds=2))
 
