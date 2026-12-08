@@ -14,6 +14,7 @@ SAi는 Slack, GitHub, 업로드 문서에 흩어진 업무 지식을 수집해 �
 - Dense+lexical 하이브리드 검색 기반 Ask SAi
 - 답변 citation 검증과 Slack Owner 에스컬레이션
 - 업무 지시의 목적·결과물·기한·단계 카드화
+- PostgreSQL 기반 작업 큐의 다중 Worker 실행과 동시성 제어(회사 단위 배타, lease, fencing)
 - 독립 실행 가능한 AI 품질·비용·지연시간 벤치마크
 
 ## 기술 스택
@@ -27,7 +28,7 @@ SAi는 Slack, GitHub, 업로드 문서에 흩어진 업무 지식을 수집해 �
 | AI | 역할별로 설정 가능한 OpenAI 모델 |
 | Embedding | `text-embedding-3-small`, 1,536 dimensions |
 | Integration | Slack, GitHub, Local File, AWS S3 |
-| Runtime | Poetry, Gunicorn, background worker |
+| Runtime | Poetry, Gunicorn, background worker (PostgreSQL 표 기반 Job Queue) |
 | Deployment | GitHub Actions, AWS EC2 |
 
 ## 시스템 구조
@@ -233,11 +234,88 @@ prompt caching과 계정별 청구 조건에 따라 실제 청구서와 소수�
 원문 청킹의 단독 개선량으로 확대 해석하지 않습니다. 평가 설계, 모델 선정 파일럿,
 재현 명령과 연구 근거는 [벤치마크 최종 리포트](sai/benchmarks/README.md)를 참고하세요.
 
+## 수집 작업 큐 다중 Worker 확장
+
+수집·처리 작업은 PostgreSQL 표 `sources_ingestionjob` 을 큐로 쓰는 background worker 가 처리합니다.
+처음에는 Worker 하나가 Job 을 순서대로 처리했습니다. Worker 를 늘리면 `SELECT ... FOR UPDATE SKIP LOCKED`
+만으로는 막을 수 없는 문제가 생겼습니다. Redis·Celery 같은 별도 브로커 없이 PostgreSQL 의 제약과 잠금으로
+해결했습니다.
+
+### 문제와 해결
+
+| 문제 | 해결 | 코드 |
+| --- | --- | --- |
+| 같은 대상에 수집 요청이 올 때마다 Job 이 생겨 같은 일을 여러 번 실행 | Job 생성 경로를 하나로 모으고, 같은 (회사, 연결, 종류)의 대기 Job 은 부분 유니크 인덱스로 하나만 둡니다. 새 요청은 그 Job 에 합칩니다 | `sources/queue.py` `enqueue_job` |
+| 같은 회사 Job 두 개가 동시에 실행돼 같은 원문을 두 번 분류 | claim 에서 같은 회사 Job 이 실행 중이면 건너뛰고(`NOT EXISTS`), 회사당 RUNNING 하나를 부분 유니크 인덱스로 강제합니다. 동시에 고른 쪽은 제약 위반 뒤 다시 고릅니다 | `sources/worker.py` `claim_job` |
+| Worker 마다 스케줄러가 돌아 주기 작업이 중복 실행되고, 큐가 바쁘면 멈춘 작업 정리가 밀림 | 스케줄러를 별도 프로세스로 분리하고 advisory lock 으로 한 번에 하나만 돌게 합니다 | `run_scheduler`, `sources/worker.py` `run_schedule` |
+| 30분 넘게 걸리는 살아 있는 Job 을 죽은 것으로 정리하고, 원래 Worker 가 그 결과를 덮어씀 | claim 때 lease(토큰·만료 시각)를 발급하고 별도 스레드가 heartbeat 로 연장합니다. 정리는 lease 만료 기준입니다. 상태 쓰기는 모두 토큰 조건부 UPDATE 라 소유권을 잃은 Worker 의 쓰기를 DB 가 0행으로 거절합니다(fencing) | `sources/lease.py` |
+| Job 이력이 쌓이면 claim 이 끝난 Job 까지 id 순으로 훑는 계획이 선택됨 | 대기 Job 만 담는 부분 인덱스 `(id) WHERE status = 'QUEUED'` 를 쓰기를 막지 않는 `CREATE INDEX CONCURRENTLY` 로 추가했습니다 | 마이그레이션 `sources/0016` |
+
+### 측정 결과
+
+<!-- results:summary -->
+| 지표 | 개선 전 | 개선 후 |
+| --- | --- | --- |
+| W1 처리량 배율, Worker 2개 (효율) | 1.98배 (99.2%) | 1.98배 (99.2%) |
+| W1 처리량 배율, Worker 4개 (효율) | 3.96배 (99.0%) | 3.96배 (99.1%) |
+| W1 처리량 배율, Worker 8개 (효율) | 7.78배 (97.2%) | 7.78배 (97.2%) |
+| W2 요청 840건으로 생긴 Job | 616 | 49 |
+| W2 같은 회사 Job 동시 실행(쌍) | 99 | 0 |
+| W2 같은 원문 중복 분류(회) | 5 | 0 |
+| W3-long 살아 있는 Job 을 죽은 것으로 정리 | 1 | 0 |
+| W3-kill 죽은 Worker 의 Job 이 RUNNING 으로 남은 시간(s) | 15.32 | 8.99 |
+| W3-pause 정리된 Job 을 깨어난 Worker 가 덮어씀 | 1 | 0 |
+| 큐가 바쁠 때 claim (이력 1,000,000건, ms) | 80.321 | 0.026 |
+| 큐가 빌 때 claim (이력 1,000,000건, ms) | 59.513 | 0.012 |
+| reaper 정리 대상 조회 (이력 1,000,000건, ms) | 37.684 | 0.011 |
+
+W1~W3: 개선 전 `63fafd1`, 개선 후 `4a3b399`, Mock 지연, 3회 반복 중 유효한 실행의 중앙값. 실행 계획: `4644f83` 에서 같은 데이터로 개선 전 스키마를 재현해 비교, EXPLAIN ANALYZE 7회 중앙값.
+<!-- /results:summary -->
+
+`4a3b399`·`4644f83` 은 PR 이 rebase 병합되기 전 커밋입니다. develop 의 `7e04f6b`·`33f4f3c` 와 파일
+내용이 같습니다.
+
+- 측정 방법
+  - AI 단계는 지연을 통제한 가짜(Mock)로 바꿨습니다. claim, Job 실행, 상태 저장, lease 는 실제 코드가 돕니다.
+  - 개선 전과 후를 같은 날 번갈아 3회씩 실행했습니다.
+- 워크로드
+  - W1 은 회사 64곳에 Job 하나씩입니다.
+  - W2 는 회사마다 수집 요청을 동시에, 그리고 주기적으로 보냅니다(Worker 4개).
+  - W3 은 장시간 Job, 실행 중 강제 종료, 일시 정지입니다(Worker 2개). 정리 기준 시간(개선 전은 시작 후 30분,
+    개선 후는 lease)을 10초로, heartbeat 와 스케줄 주기를 2초로 줄여 쟀습니다.
+- W1 확장 배율은 개선 전과 후가 같습니다.
+  - 회사가 모두 다른 워크로드라 개선 전에도 정합성 문제가 드러나지 않습니다.
+  - Job 하나의 큐 비용(claim·상태 저장)이 실행 시간보다 훨씬 작아 Worker 8개까지 거의 선형입니다.
+  - 이번 작업의 목적은 Worker 를 늘려도 정합성이 깨지지 않게 하는 것입니다.
+- W2·W3 의 개선 전 수치는 Worker 를 늘렸을 때 실제로 생기는 문제를 재현한 것입니다.
+  - W2(회사 8곳)에서 같은 대상의 대기 Job 이 하나로 합쳐져 생긴 Job 이 616개에서 49개로 줄었습니다.
+    49개는 앞 Job 이 실행을 시작한 뒤 들어온 요청으로 새로 생긴 Job 입니다.
+  - 같은 회사 동시 실행, 원문 중복 분류, 살아 있는 Job 오정리, 정리된 Job 덮어쓰기는 개선 후 0입니다.
+  - W3-kill 에서 개선 전 reaper 는 Worker 루프 안에서 큐가 비었을 때만 돌았습니다. 그래서 정리 기준 시간보다
+    약 6초(중앙값 6.38초) 늦게 정리했습니다. 개선 후에는 별도 스케줄러가 주기마다 돌아 lease 만료 직후 정리했습니다.
+  - 실제 기본값(lease 120초, 스케줄 주기 60초)에서는 Worker 가 죽은 뒤 정리까지 최대 약 180초가 걸립니다.
+- 실행 계획은 끝난 Job 이력 100만 건에서 쟀습니다.
+  - 개선 전 쿼리는 이력 전체를 읽습니다.
+  - 개선 후 쿼리는 부분 인덱스로 대기·실행 중 Job 만 읽습니다.
+  - claim 인덱스가 없을 때는 이력 1천~10만 건에서 planner 가 PK 를 id 순으로 훑는 계획을 골랐습니다.
+    이력 10만 건에서 4.721ms 였고, 인덱스를 추가한 뒤에는 이력 1천~100만 건 모두 0.024~0.026ms 였습니다.
+- claim 인덱스(`0016`) 전후로 W1·W2 를 Worker 4개로 다시 쟀습니다.
+  - 처리량과 DB 부하 차이는 반복 간 범위 안이었습니다.
+
+한계
+
+- Mock 지연이라 실제 LLM 의 응답 시간 분산과 rate limit 은 반영되지 않습니다. 실제 LLM 으로는 측정하지 않았습니다.
+- Windows 11 한 대에서 Worker 와 Docker PostgreSQL 을 함께 돌려 쟀습니다. 운영 환경과 CPU·디스크·네트워크가 다릅니다.
+- 측정 하니스는 실행마다 큐 표를 비웁니다. 그래서 처리량 측정에는 Job 이력의 영향이 없고, 이력 영향은 실행 계획으로만 확인했습니다.
+- 결과 JSON 은 저장소에 포함하지 않습니다. 측정 명령은 [벤치마크 README](sai/benchmarks/README.md#worker-확장-측정)에
+  있습니다.
+
 ## 프로젝트 구조
 
 ```text
 backend/
 ├── .github/workflows/  # EC2 배포
+├── deploy/systemd/     # 스케줄러 1개 + Worker N개 systemd 예시 (운영 미반영)
 ├── docker-compose.yml  # 로컬 PostgreSQL + pgvector
 ├── README.md
 └── sai/
@@ -250,7 +328,7 @@ backend/
     ├── qna/            # Ask SAi, Citation, Escalation
     ├── cards/          # Instruction Card와 Task
     ├── policy/         # 회사 위험 키워드
-    └── benchmarks/     # 오프라인 평가 패키지와 최종 리포트
+    └── benchmarks/     # 오프라인 평가 패키지와 최종 리포트, Worker 확장 측정 하니스
 ```
 
 ## 로컬 실행
@@ -286,6 +364,22 @@ poetry run python manage.py runserver
 poetry run python manage.py run_jobs
 ```
 
+`run_jobs` 하나는 Job 처리와 주기 작업을 함께 돕니다. 주기 작업은 멈춘 작업 정리, 답장 회수, 주기 수집입니다.
+Worker 를 여러 개 띄울 때는 다음처럼 나눕니다.
+
+- 스케줄러 1개: `run_scheduler`
+- Worker N개: 각각 `run_jobs --no-schedule --worker-id N`
+
+```powershell
+poetry run python manage.py run_scheduler
+poetry run python manage.py run_jobs --no-schedule --worker-id 1
+poetry run python manage.py run_jobs --no-schedule --worker-id 2
+```
+
+- 스케줄러를 실수로 두 개 띄워도 한 바퀴는 한 프로세스만 돕니다(advisory lock).
+- 서버용 systemd 예시는 `deploy/systemd/` 에 있습니다. 운영 서버에는 아직 반영하지 않았습니다.
+  운영 배포는 기존 `sai-worker` 하나로 동작합니다.
+
 | 주소 | 용도 |
 | --- | --- |
 | `/health/` | 상태 확인 |
@@ -310,6 +404,9 @@ worker는 수집, 분류, 청킹, 번역, 임베딩, 핸드북 초안, 카드 �
 | `HANDBOOK_AUTO_PROMOTION_RECENT_DAYS` | `30` | 최근 근거 인정 기간 |
 | `OPENAI_TIMEOUT` | `30` | OpenAI 호출 timeout(초) |
 | `OPENAI_MAX_RETRIES` | `1` | OpenAI SDK 최대 retry |
+| `JOB_LEASE_SECONDS` | `120` | 마지막 heartbeat 뒤 이 시간이 지나면 스케줄러가 Job 을 죽은 것으로 정리 |
+| `JOB_HEARTBEAT_SECONDS` | `30` | 실행 중 Job 의 lease 연장 주기. `JOB_LEASE_SECONDS` 보다 짧아야 함 |
+| `JOB_MAX_RUNTIME_SECONDS` | `7200` | 이 시간이 지나면 연장을 멈춰 매달린 Job 이 회사를 계속 막지 않게 함 |
 
 분류, 초안, 번역, 답변, fallback과 embedding 모델은 각각 별도 환경 설정으로 교체할
 수 있습니다. 실제 키와 운영 모델명은 환경변수 또는 비공개 secret에서 관리합니다.
@@ -323,10 +420,19 @@ poetry run python manage.py makemigrations --check --dry-run
 poetry run python manage.py check
 ```
 
+작업 큐 동시성 테스트(`sources/tests_concurrency.py`)는 실제 PostgreSQL 에서 스레드마다 별도 DB 연결로
+경쟁을 재현합니다. 전체 스위트에 포함되며 따로 돌릴 수도 있습니다.
+
+```powershell
+poetry run python manage.py test --tag concurrency
+```
+
 최근 검증 결과:
 
 - 벤치마크 단위 테스트: 12개 통과
-- 전체 백엔드 테스트: 898개 통과
+- 전체 백엔드 테스트: 1,024개 중 1,023개 통과
+  - 실패 1개는 `handbook.tests.DraftEntriesTests.test_a_message_without_a_parent_has_no_parent_line` 입니다.
+  - 이 테스트만 OpenAI 키 설정을 덮어쓰지 않아 `OPENAI_API_KEY` 가 없는 환경에서 실패합니다. 작업 큐 변경 이전부터 있던 문제입니다.
 - 마이그레이션 누락: 없음
 - Django system check: 이상 없음
 
@@ -354,6 +460,10 @@ GitHub Actions
 항목은 `reviewStatus=APPROVED`가 현재 상태이며, 새로 추가된 `promotionType`의 기본값만
 보고 검토 대기로 판단하거나 기존 규칙을 `AUTO_PROMOTED`로 일괄 변경하면 안 됩니다.
 
+다중 Worker 구성(`deploy/systemd/` 의 스케줄러 1개 + Worker N개)은 운영에 반영하지 않았습니다. 운영은
+지금도 `sai-worker` 하나가 Job 처리와 주기 작업을 함께 맡습니다. 전환할 때는 기존 `sai-worker` 를 끄고
+새 유닛을 켜야 합니다. 배포 워크플로의 재시작 대상도 함께 바꿔야 합니다.
+
 ## 설계 원칙
 
 - **Grounded First**: 사내 근거가 있을 때만 답변합니다.
@@ -362,6 +472,7 @@ GitHub Actions
 - **Scope Isolation**: 회사와 프로젝트 지식을 분리합니다.
 - **Traceable Evidence**: 규칙, 답변과 승격 판단의 근거를 보존합니다.
 - **Idempotent Processing**: worker 재시도가 중복 승격과 중복 외부 호출을 만들지 않게 합니다.
+- **Fenced Ownership**: 실행 중인 Job 의 상태는 유효한 lease 를 가진 Worker 만 바꿀 수 있습니다.
 - **Backward-Compatible API**: 기존 응답 필드를 유지하며 새 자동화 정보를 추가합니다.
 - **Recoverable State**: 물리 삭제보다 보관·비활성화와 revision 이력을 우선합니다.
 - **Measured Improvement**: 품질, 비용, 지연시간과 실패율을 같은 데이터셋으로 비교합니다.
