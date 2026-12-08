@@ -152,11 +152,13 @@ def seed_history(history, companies, queued, running, expired, seed=42):
     }
 
 
+# 병렬 VACUUM 은 정리할 행 목록을 동적 공유 메모리(/dev/shm)에 둔다. Docker 컨테이너 기본 /dev/shm 은 64MB 라
+# 이력 100만 건에서 "could not resize shared memory segment" 로 실패한다. 한 프로세스로 정리한다.
 def vacuum_analyze():
     from django.db import connection
 
     with connection.cursor() as cursor:
-        cursor.execute('VACUUM (ANALYZE) sources_ingestionjob')
+        cursor.execute('VACUUM (ANALYZE, PARALLEL 0) sources_ingestionjob')
 
 
 def table_size():
