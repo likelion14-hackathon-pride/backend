@@ -18,6 +18,25 @@ from .metrics import dig
 
 
 DEFAULT_RESULTS_DIR = Path(__file__).resolve().parents[1] / 'results' / 'worker_scaling'
+# README 요약 표의 실행 계획 행: (설명, 개선 전 쿼리 이름, 개선 후 쿼리 이름 후보).
+# 개선 후는 앞에 있는 이름부터 찾는다. claim 인덱스(S3)를 재지 않은 예전 explain 결과에서도 표를 만들 수 있다.
+SUMMARY_PLANS = (
+    (
+        '큐가 바쁠 때 claim',
+        '개선 전 claim (회사 배타 없음, 개선 전 스키마)',
+        ('개선 후 claim + claim 인덱스 (S3)', '개선 후 claim (회사 배타 NOT EXISTS)'),
+    ),
+    (
+        '큐가 빌 때 claim',
+        '빈 큐: 개선 전 claim (개선 전 스키마)',
+        ('빈 큐: 개선 후 claim + claim 인덱스 (S3)', '빈 큐: 개선 후 claim'),
+    ),
+    (
+        'reaper 정리 대상 조회',
+        '개선 전 reaper 후보 조회 (개선 전 스키마)',
+        ('개선 후 reaper 후보 조회 (lease 만료)',),
+    ),
+)
 BLOCK = re.compile(
     r'(<!-- results:(?P<name>[\w-]+) -->\n)(?P<body>.*?)(<!-- /results:(?P=name) -->)', re.DOTALL
 )
@@ -331,6 +350,60 @@ class Report:
 
         return header + '\n\n' + explain_table(self.explain)
 
+    # 가장 큰 이력 규모에서 쿼리 이름으로 실행 시간을 찾는다. 없으면 None.
+    def plan_ms(self, labels):
+        if self.explain is None:
+            return None, None
+        largest = max(self.explain['results'], key=lambda result: result['history'])
+        queries = {query['label']: query for query in largest['queries']}
+        for label in labels:
+            if label in queries:
+                return largest['history'], queries[label]['execution_ms']
+
+        return largest['history'], None
+
+    # README 용 요약. 시나리오별 표의 핵심 지표만 개선 전과 후로 나란히 보인다.
+    def summary(self):
+        def scaled(commit, workers):
+            speedup, efficiency = self.scaling(commit, 'W1', workers)
+            return '-' if speedup is None else f'{speedup:.2f}배 ({percent(efficiency)})'
+
+        def both(scenario, workers, path, digits=0):
+            before, after = self.pair(scenario, workers)
+            return [fmt(median(before, path), digits), fmt(median(after, path), digits)]
+
+        requests = median(self.get(self.after, 'W2', 4), 'requests.total')
+        rows = [
+            [f'W1 처리량 배율, Worker {workers}개 (효율)', scaled(self.before, workers), scaled(self.after, workers)]
+            for workers in self.workers('W1') if workers > 1
+        ]
+        rows += [
+            [f'W2 요청 {fmt(requests, 0)}건으로 생긴 Job', *both('W2', 4, 'jobs.total')],
+            ['W2 같은 회사 Job 동시 실행(쌍)', *both('W2', 4, 'jobs.same_company_overlap.pairs')],
+            ['W2 같은 원문 중복 분류(회)', *both('W2', 4, 'processing.extra_processings')],
+            ['W3-long 살아 있는 Job 을 죽은 것으로 정리', *both('W3-long', 2, 'faults.finished_after_reap')],
+            ['W3-kill 죽은 Worker 의 Job 이 RUNNING 으로 남은 시간(s)',
+             *both('W3-kill', 2, 'faults.stuck_seconds', 2)],
+            ['W3-pause 정리된 Job 을 깨어난 Worker 가 덮어씀', *both('W3-pause', 2, 'faults.overwritten')],
+        ]
+        for label, before_label, after_labels in SUMMARY_PLANS:
+            history, before_ms = self.plan_ms((before_label,))
+            _, after_ms = self.plan_ms(after_labels)
+            if history is not None:
+                rows.append([f'{label} (이력 {history:,}건, ms)', fmt(before_ms, 3), fmt(after_ms, 3)])
+
+        repeats = '·'.join(str(count) for count in sorted({item['repeat'] for item in self.results.values()}))
+        note = (
+            f'W1~W3: 개선 전 `{self.before}`, 개선 후 `{self.after}`, Mock 지연, {repeats}회 반복 중 유효한 실행의 중앙값.'
+        )
+        if self.explain is not None:
+            note += (
+                f' 실행 계획: `{self.explain["environment"]["commit"]}` 에서 같은 데이터로 개선 전 스키마를 재현해 비교, '
+                f'EXPLAIN ANALYZE {self.explain["config"]["repeat"]}회 중앙값.'
+            )
+
+        return table(['지표', '개선 전', '개선 후'], rows) + '\n\n' + note
+
     def blocks(self):
         return {
             'environment': self.environment,
@@ -341,6 +414,7 @@ class Report:
             'w3': self.w3,
             'resources': self.resources,
             'explain': self.explain_block,
+            'summary': self.summary,
         }
 
 
