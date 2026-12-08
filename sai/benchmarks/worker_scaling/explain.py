@@ -6,10 +6,12 @@ EXPLAIN ANALYZE 는 문장을 실제로 실행하므로(UPDATE, FOR UPDATE 포�
 
 개선 전 비교
 - 개선 전 claim·reaper 는 지금 코드에 없어서 개선 전(develop 63fafd1)과 같은 조건의 QuerySet 으로 만든다
-- 개선 전 스키마에는 부분 유니크 인덱스 2개가 없었다. 같은 트랜잭션에서 두 인덱스를 지운 뒤 EXPLAIN 하고 롤백한다
-  (PostgreSQL 은 DDL 도 트랜잭션 안에서 되돌린다). lease 컬럼 3개는 남지만 쓰지 않는 nullable 컬럼이라 계획에 영향이 없다
+- 개선 전 스키마에는 부분 유니크 인덱스 2개와 claim 인덱스가 없었다. 같은 트랜잭션에서 세 인덱스를 지운 뒤
+  EXPLAIN 하고 롤백한다 (PostgreSQL 은 DDL 도 트랜잭션 안에서 되돌린다). lease 컬럼 3개는 남지만 쓰지 않는
+  nullable 컬럼이라 계획에 영향이 없다
+- claim 인덱스(S3)만 지운 경우도 잰다. S3 이전(Phase 4) 스키마의 claim 이다
 
-병목 후보 인덱스도 같은 방식으로 트랜잭션 안에서만 만들어 보고 롤백한다. 운영 스키마는 바꾸지 않는다.
+새 인덱스 후보를 시험할 때는 create_indexes 로 트랜잭션 안에서만 만들어 보고 롤백한다.
 큐가 빈 상태(Worker 가 쉬면서 claim 을 되풀이)는 대기·실행 Job 을 지우고 통계를 다시 모은 뒤 잰다.
 """
 import json
@@ -31,12 +33,12 @@ BULK_BATCH = 5_000
 
 QUEUED_INDEX = 'uniq_queued_job_per_connection_kind'
 RUNNING_INDEX = 'uniq_running_job_per_company'
-# 개선 전 스키마: Phase 2 에서 추가한 부분 유니크 인덱스가 없다.
-BEFORE_SCHEMA = (QUEUED_INDEX, RUNNING_INDEX)
-# 병목 후보를 확인하려고 측정 트랜잭션 안에서만 만들어 보는 인덱스. 운영 스키마에는 없다.
-CANDIDATE_INDEX = (
-    "CREATE INDEX bench_candidate_queued_id ON sources_ingestionjob (id) WHERE status = 'QUEUED'"
-)
+# S3: claim 이 대기 Job 을 id 순으로 찾는 부분 인덱스 (sources 0016)
+CLAIM_INDEX = 'queued_job_claim_order'
+# 개선 전 스키마: Phase 2 의 부분 유니크 인덱스와 S3 의 claim 인덱스가 없다.
+BEFORE_SCHEMA = (QUEUED_INDEX, RUNNING_INDEX, CLAIM_INDEX)
+# S3 이전(Phase 4) 스키마: claim 인덱스만 없다.
+BEFORE_CLAIM_INDEX = (CLAIM_INDEX,)
 
 # 큐 상태. busy: 대기·실행 Job 이 있음. idle: 큐가 비어 Worker 가 쉬면서 claim 을 되풀이하는 상태
 STATES = ('busy', 'idle')
@@ -44,9 +46,9 @@ STATES = ('busy', 'idle')
 # (큐 상태, 묶음, 설명, 잡은 SQL 이름, 지울 인덱스, 만들 인덱스)
 QUERIES = (
     ('busy', 'claim', '개선 전 claim (회사 배타 없음, 개선 전 스키마)', 'before.claim', BEFORE_SCHEMA, ()),
-    ('busy', 'claim', '개선 후 claim (회사 배타 NOT EXISTS)', 'claim.select', (), ()),
-    ('busy', 'claim', '개선 후 claim, 부분 인덱스를 지운 경우 (참고)', 'claim.select', BEFORE_SCHEMA, ()),
-    ('busy', 'claim', '개선 후 claim + 후보 인덱스 (id) WHERE QUEUED', 'claim.select', (), (CANDIDATE_INDEX,)),
+    ('busy', 'claim', '개선 후 claim, claim 인덱스 없음 (S3 이전)', 'claim.select', BEFORE_CLAIM_INDEX, ()),
+    ('busy', 'claim', '개선 후 claim + claim 인덱스 (S3)', 'claim.select', (), ()),
+    ('busy', 'claim', '개선 후 claim, 부분 인덱스를 모두 지운 경우 (참고)', 'claim.select', BEFORE_SCHEMA, ()),
     ('busy', 'claim', 'claim 상태 변경 UPDATE (lease 발급)', 'claim.update', (), ()),
     ('busy', 'reaper', '개선 전 reaper 후보 조회 (개선 전 스키마)', 'before.reaper', BEFORE_SCHEMA, ()),
     ('busy', 'reaper', '개선 후 reaper 후보 조회 (lease 만료)', 'reaper.select', (), ()),
@@ -54,8 +56,8 @@ QUERIES = (
     ('busy', 'enqueue', 'enqueue 병합 대상 잠금 조회', 'enqueue.merge', (), ()),
     ('busy', 'heartbeat', 'heartbeat lease 연장 UPDATE', 'heartbeat.renew', (), ()),
     ('idle', 'claim', '빈 큐: 개선 전 claim (개선 전 스키마)', 'before.claim', BEFORE_SCHEMA, ()),
-    ('idle', 'claim', '빈 큐: 개선 후 claim', 'claim.select', (), ()),
-    ('idle', 'claim', '빈 큐: 개선 후 claim + 후보 인덱스', 'claim.select', (), (CANDIDATE_INDEX,)),
+    ('idle', 'claim', '빈 큐: 개선 후 claim, claim 인덱스 없음 (S3 이전)', 'claim.select', BEFORE_CLAIM_INDEX, ()),
+    ('idle', 'claim', '빈 큐: 개선 후 claim + claim 인덱스 (S3)', 'claim.select', (), ()),
 )
 
 
