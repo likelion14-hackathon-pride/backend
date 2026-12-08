@@ -288,6 +288,51 @@ class ResultsDocTests(unittest.TestCase):
 
         self.assertEqual(render(edited, self.report())[1], ['w1'])
 
+    def explain_file(self, queries_by_history):
+        data = {
+            'environment': {'commit': 'ccccccc'},
+            'config': {'repeat': 7},
+            'results': [
+                {'history': history, 'queries': [
+                    {'label': label, 'execution_ms': value} for label, value in queries.items()
+                ]}
+                for history, queries in queries_by_history.items()
+            ],
+        }
+        (self.root / 'explain.json').write_text(json.dumps(data), encoding='utf-8')
+        manifest = json.loads(self.manifest.read_text(encoding='utf-8'))
+        self.manifest.write_text(json.dumps({**manifest, 'explain': 'explain.json'}), encoding='utf-8')
+
+    def test_summary_without_w2_w3_or_explain(self):
+        summary = self.report().summary()
+
+        # 배율의 기준은 각 커밋의 Worker 1개: 129 / 33, 127 / 32.5
+        self.assertIn('| W1 처리량 배율, Worker 4개 (효율) | 3.91배 (97.7%) | 3.91배 (97.7%) |', summary)
+        self.assertIn('| W2 같은 회사 Job 동시 실행(쌍) | - | - |', summary)
+        self.assertNotIn('ms)', summary)
+        # 반복 횟수는 결과 파일의 repeat 에서 읽는다 (무효인 반복도 센다).
+        self.assertIn('개선 전 `aaaaaaa`, 개선 후 `bbbbbbb`, Mock 지연, 3회 반복', summary)
+
+    def test_summary_uses_the_largest_history_and_prefers_the_claim_index(self):
+        self.explain_file({
+            1_000: {'개선 전 claim (회사 배타 없음, 개선 전 스키마)': 0.05},
+            100_000: {
+                '개선 전 claim (회사 배타 없음, 개선 전 스키마)': 4.8,
+                '개선 후 claim (회사 배타 NOT EXISTS)': 4.9,
+                '개선 후 claim + claim 인덱스 (S3)': 0.025,
+                '빈 큐: 개선 전 claim (개선 전 스키마)': 3.2,
+                '빈 큐: 개선 후 claim': 0.016,
+            },
+        })
+
+        summary = self.report().summary()
+
+        self.assertIn('| 큐가 바쁠 때 claim (이력 100,000건, ms) | 4.800 | 0.025 |', summary)
+        # claim 인덱스를 재지 않은 결과에서는 예전 이름을 쓴다. 없는 쿼리는 '-'.
+        self.assertIn('| 큐가 빌 때 claim (이력 100,000건, ms) | 3.200 | 0.016 |', summary)
+        self.assertIn('| reaper 정리 대상 조회 (이력 100,000건, ms) | - | - |', summary)
+        self.assertIn('실행 계획: `ccccccc`', summary)
+
     def test_unknown_block(self):
         with self.assertRaises(ManifestError):
             render('<!-- results:nope -->\n<!-- /results:nope -->\n', self.report())
