@@ -14,10 +14,11 @@ from sources import worker
 from sources.models import IngestionJob
 
 from .worker_scaling.explain import (
-    CANDIDATE_INDEX,
+    CLAIM_INDEX,
     QUERIES,
     RUNNING_INDEX,
     QUEUED_INDEX,
+    explain,
     measure_history,
     summarize_plan,
 )
@@ -178,10 +179,9 @@ class ExplainHistoryTests(TransactionTestCase):
         for query in result['queries']:
             self.assertTrue(query['nodes'])
             self.assertIsNotNone(query['execution_ms'])
-        # 지운 인덱스는 롤백으로 돌아오고, 후보 인덱스는 남지 않는다.
+        # 지운 인덱스(부분 유니크 2개, claim 인덱스)는 롤백으로 돌아온다.
         self.assertEqual(self.indexes(), before_indexes)
-        self.assertTrue({QUEUED_INDEX, RUNNING_INDEX} <= before_indexes)
-        self.assertNotIn(CANDIDATE_INDEX.split()[2], before_indexes)
+        self.assertTrue({QUEUED_INDEX, RUNNING_INDEX, CLAIM_INDEX} <= before_indexes)
         # claim·reaper·heartbeat 를 실행해 SQL 을 잡았지만 상태는 그대로다. idle 측정을 위해 큐만 비웠다.
         self.assertEqual(result['tables']['busy']['rows'], 30 + 4 + 2)
         self.assertEqual(result['tables']['idle']['rows'], 30)
@@ -189,6 +189,19 @@ class ExplainHistoryTests(TransactionTestCase):
             status__in=[IngestionJob.Status.QUEUED, IngestionJob.Status.RUNNING]
         ).exists())
         self.assertFalse(IngestionJob.objects.filter(errors__isnull=False).exists())
+
+    # 새 인덱스 후보는 측정 트랜잭션 안에서만 만들어 본다. 끝나면 남지 않는다.
+    def test_trial_index_exists_only_inside_the_measurement(self):
+        before_indexes = self.indexes()
+
+        plan = explain(
+            "SELECT id FROM sources_ingestionjob WHERE created_at > now() ORDER BY created_at LIMIT 1",
+            create_indexes=('CREATE INDEX bench_trial_created ON sources_ingestionjob (created_at)',),
+        )
+
+        self.assertIn('Plan', plan)
+        self.assertEqual(self.indexes(), before_indexes)
+        self.assertNotIn('bench_trial_created', before_indexes)
 
 
 def run_result(workers, makespan, valid=True, **extra):
