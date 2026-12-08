@@ -9,8 +9,8 @@
 # - 이 구성은 기존 sai-worker.service(스케줄 포함 Worker 1개)를 대신한다. 기존 서비스는 끄고 바꾼다.
 # - Worker 는 --no-schedule 이라 주기 작업(멈춘 작업 정리, 답장 회수, 주기 수집)을 하지 않는다.
 #   sai-scheduler.service 를 반드시 함께 켠다.
-# - Job 소유권(lease·fencing)이 들어가기 전에는 Worker 를 2개 이상 켜지 않는다. 지금은 30분 넘게 실행 중인 Job 을
-#   reaper 가 실패로 정리하면 같은 회사 Job 이 겹쳐 돌 수 있다.
+# - Worker 는 claim 한 Job 에 lease 를 받고, 실행 중에는 heartbeat 로 연장한다(JOB_LEASE_SECONDS, JOB_HEARTBEAT_SECONDS).
+#   정리는 lease 만료 기준이라 오래 걸리는 살아 있는 Job 은 정리되지 않는다. lease 를 잃은 Worker 의 상태 쓰기는 DB 가 거절한다.
 # - User, WorkingDirectory, poetry 경로는 서버에 맞춘다 (.github/workflows/deploy.yml 기준 ~/backend/sai).
 
 [Unit]
@@ -26,7 +26,7 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=/home/ubuntu/.local/bin/poetry run python manage.py run_jobs --no-schedule --worker-id %i
 Restart=always
 RestartSec=5
-# 종료 신호를 받으면 처리 중이던 Job 은 RUNNING 으로 남고, 스케줄러의 reaper 가 정리한다.
+# 종료 신호를 받으면 처리 중이던 Job 은 RUNNING 으로 남는다. heartbeat 가 멈추므로 lease 가 만료된 뒤 스케줄러의 reaper 가 정리한다.
 TimeoutStopSec=30
 
 [Install]
